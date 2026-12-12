@@ -4,7 +4,7 @@
 
 Review rendered Markdown diffs in GitLab merge requests. Read changes in Inline or Split and start line or range discussions in GitLab’s own editor.
 
-[Download the ZIP](https://github.com/passwordhash/gitlab-markdown-review/releases/download/v0.3.1/gitlab-markdown-review-0.3.1.zip) · [Инструкция на русском](docs/ru.md)
+[Download the ZIP](https://github.com/passwordhash/gitlab-markdown-review/raw/9806ebce0a20856c5324ebc70384808ebeb63df1/gitlab-markdown-review-0.3.1.zip) · [Инструкция на русском](docs/ru.md)
 
 <sub>GITLAB is a trademark of GitLab Inc. in the United States and other countries and regions.</sub>
 
