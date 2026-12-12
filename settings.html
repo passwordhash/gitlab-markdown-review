@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Markdown Review for GitLab™</title>
+  </head>
+  <body>
+    <main>
+      <h1>Markdown Review for GitLab™</h1>
+      <button id="connect-current" type="button" class="primary" hidden>Enable on this GitLab</button>
+      <form id="add-origin">
+        <label for="origin-input">GitLab address</label>
+        <div class="field">
+          <input id="origin-input" type="url" inputmode="url" placeholder="https://gitlab.example.com" required>
+          <button type="submit">Add GitLab</button>
+        </div>
+      </form>
+      <section aria-labelledby="connected">
+        <h2 id="connected">Connected GitLab instances</h2>
+        <p id="empty">No instances connected.</p>
+        <ul id="origin-list" aria-labelledby="connected"></ul>
+      </section>
+      <p id="status" role="status" aria-live="polite"></p>
+    </main>
+    <script type="module" src="/src/settings.ts"></script>
+  </body>
+</html>

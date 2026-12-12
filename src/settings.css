@@ -1,0 +1,108 @@
+:root {
+  color-scheme: light dark;
+  font: 14px/1.45 system-ui, sans-serif;
+}
+
+body {
+  margin: 0;
+  min-width: 22rem;
+  color: CanvasText;
+  background: Canvas;
+}
+
+main {
+  max-width: 32rem;
+  margin: 0 auto;
+  padding: 1.15rem;
+}
+
+h1 {
+  margin: 0 0 1.15rem;
+  font-size: 1.2rem;
+}
+
+h2 {
+  margin: 1.15rem 0 0.35rem;
+  font-size: 0.95rem;
+}
+
+label {
+  display: block;
+  margin-bottom: 0.35rem;
+  font-weight: 600;
+}
+
+.field,
+li {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+input,
+button {
+  box-sizing: border-box;
+  min-height: 2rem;
+  padding: 0.3rem 0.55rem;
+  border: 1px solid color-mix(in srgb, CanvasText 30%, Canvas);
+  border-radius: 0.35rem;
+  font: inherit;
+}
+
+input {
+  flex: 1;
+  min-width: 0;
+  color: CanvasText;
+  background: Canvas;
+}
+
+button {
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.primary {
+  margin-bottom: 0.8rem;
+  color: white;
+  background: #1f62bc;
+  border-color: #1f62bc;
+}
+
+button:focus-visible,
+input:focus-visible {
+  outline: 2px solid Highlight;
+  outline-offset: 2px;
+}
+
+ul {
+  padding: 0;
+  margin: 0;
+  list-style: none;
+}
+
+li {
+  justify-content: space-between;
+  margin-top: 0.45rem;
+}
+
+li span {
+  overflow-wrap: anywhere;
+}
+
+p {
+  margin: 0.4rem 0 0;
+}
+
+#status:empty {
+  display: none;
+}
+
+#status.error {
+  color: #ae1800;
+}
+
+@media (prefers-color-scheme: dark) {
+  #status.error {
+    color: #ffae99;
+  }
+}
