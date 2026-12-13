@@ -1,10 +1,10 @@
 # Markdown Review for GitLab™
 
-[![Release v0.4.2](https://img.shields.io/badge/release-v0.4.2-2563eb)](https://github.com/passwordhash/gitlab-markdown-review/raw/fc6b1cae08df5cad01fd87d72c5dfe0a897379f8/gitlab-markdown-review-0.4.2.zip) ![Chrome 120+](https://img.shields.io/badge/Chrome-120%2B-4285f4)
+[![Release v0.4.4](https://img.shields.io/badge/release-v0.4.4-2563eb)](https://github.com/passwordhash/gitlab-markdown-review/raw/327b039e0f5552317f95bf9aaa581ea3cefdc293/gitlab-markdown-review-0.4.4.zip) ![Chrome 120+](https://img.shields.io/badge/Chrome-120%2B-4285f4)
 
 Review rendered Markdown diffs in GitLab merge requests. Read changes in Inline or Split and start discussions on exact lines or ranges in GitLab’s own editor.
 
-[Download v0.4.2 ZIP](https://github.com/passwordhash/gitlab-markdown-review/raw/fc6b1cae08df5cad01fd87d72c5dfe0a897379f8/gitlab-markdown-review-0.4.2.zip) · [Инструкция на русском](docs/ru.md)
+[Download v0.4.4 ZIP](https://github.com/passwordhash/gitlab-markdown-review/raw/327b039e0f5552317f95bf9aaa581ea3cefdc293/gitlab-markdown-review-0.4.4.zip) · [Инструкция на русском](docs/ru.md)
 
 <sub>GITLAB is a trademark of GitLab Inc. in the United States and other countries and regions.</sub>
 
@@ -12,7 +12,7 @@ Review rendered Markdown diffs in GitLab merge requests. Read changes in Inline 
 
 ## Install
 
-1. Download `gitlab-markdown-review-0.4.2.zip` using the link above and extract it.
+1. Download `gitlab-markdown-review-0.4.4.zip` using the link above and extract it.
 2. In Chrome, open `chrome://extensions`, turn on **Developer mode**, and choose **Load unpacked**. Select the folder containing `manifest.json`.
 3. Open a merge request on GitLab.com or your self-managed HTTPS instance. Click the extension icon, select **Enable on this GitLab**, and approve access to that host.
 
@@ -21,9 +21,9 @@ To update an unpacked installation, extract the new ZIP into the same folder, cl
 ## Review
 
 - On **Changes**, use **View** or **Compare changes → Markdown view**. With focus on the page outside an editor, press **Ctrl+Shift+M** (physical **Control** on macOS).
-- Hover a changed row or focus its number to reveal **+**. Code and table rows have individual source numbers. Multiline paragraphs, quotes, and list items get the same controls when they map cleanly to the source. Grouped blocks offer a line chooser when several lines changed.
+- Hover a changed row or focus its number to reveal **+**. Code and table rows have individual source numbers. Multiline paragraphs, quotes, and list items also show controls beside each row when they map cleanly to the source. Grouped text and commentable lines without their own row use a source-line chooser when needed.
 - Drag in the left gutter or Shift-click line numbers to select a range within one visible hunk on the same side. Existing discussions stay in GitLab.
-- Use **Raw** for code fence markers, language labels, table separators, ranges crossing a table separator, and collapsed context. Drafts on hidden lines keep their file in Raw until the form closes.
+- Use **Raw** for code fence markers, language labels, table separators, ranges crossing a table separator, collapsed context, and other lines without a Markdown gutter control. With Markdown selected, a file temporarily stays in Raw while it has several open comment editors or an editor on a hidden line. The Markdown view returns when the remaining editor can be shown with its rendered row or all editors close.
 - Read headings, tables, nested lists, task lists, and local syntax highlighting for SQL, Go, Python, and shell. The extension uses your existing GitLab session.
 
 ## Media previews

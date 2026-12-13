@@ -36,8 +36,9 @@ type NativeLine = {
 };
 type NativeTarget = Pick<NativeLine, 'side' | 'number'>;
 type Action = NativeTarget & { kind: 'comment' | 'thread'; text?: string };
+type ProjectedDraft = { line: NativeLine; block: PreviewBlock };
 type GutterSource = { side: Side; block: Pick<MarkdownBlock, 'startLine' | 'endLine' | 'anchors'> };
-type SourceProjection = { element: HTMLElement; kind: 'item' | 'code' | 'table' | 'prose' };
+type SourceProjection = { element: HTMLElement; kind: 'item' | 'code' | 'table' | 'prose' | 'blank' };
 type RangeBarriers = Record<Side, Map<number, 'fence' | 'table'>>;
 type PreviewBlock = {
   cell: HTMLElement;
@@ -91,7 +92,12 @@ type PendingScroll = { card: HTMLElement; top: number };
 type ViewSetting = { row: HTMLElement; checkbox: HTMLInputElement };
 type MediaKind = 'image' | 'video' | 'audio';
 type MediaMarker = { marker: HTMLElement; side: Side };
-type PreviewBuild = { blocks: PreviewBlock[]; media: MediaMarker[]; rangeBarriers: RangeBarriers };
+type PreviewBuild = {
+  blocks: PreviewBlock[];
+  media: MediaMarker[];
+  rangeBarriers: RangeBarriers;
+  nativeLines: Map<string, NativeLine | null>;
+};
 type MediaResource = {
   kind: MediaKind;
   source: URL;
@@ -124,6 +130,13 @@ const rapidCards = 'diff-file[data-file-data]';
 const fileCards = classicCards + ', ' + rapidCards;
 const classicGrid = '.diff-grid.diff-table.text-file';
 const rapidGrid = 'table.rd-text-view-root';
+const classicNoteRow = ':is([data-testid="notes-holder"], .diff-grid-comments, .diff-grid-drafts)';
+const rapidNoteRow = 'tr[data-discussion-row="true"]';
+const draftEditorSelector = 'textarea, [contenteditable="true"]';
+const draftComposerSelector = '[data-note-form="true"], .js-discussion-note-form';
+const newDiscussionComposer = 'form.diff-comment-form[data-line-code], .diff-comment-form.js-discussion-note-form, '
+  + '.rd-diff-line-discussions-list > [data-focus-highlight] > [data-discussion-id] [data-note-form="true"]';
+const existingDiscussionEditor = '[data-testid="discussion-content"], [data-testid="reply-wrapper"], .js-discussion-container';
 const storageKeys = ['enabledOrigins', settingsKey];
 const state = globalThis as typeof globalThis & { gitlabMarkdownReviewInstalled?: boolean };
 const nonEditableInputTypes = new Set(['button', 'checkbox', 'color', 'file', 'hidden', 'image', 'radio', 'range', 'reset', 'submit']);
@@ -520,7 +533,7 @@ function mountGutter(
   };
 }
 
-function trackProjectedHover(contents: HTMLElement, blocks: PreviewBlock[]) {
+function trackProjectedHover(contents: HTMLElement, blocks: PreviewBlock[], fallback?: PreviewBlock) {
   if (!blocks.length) return;
   const gutters = new Map(blocks.map(({ projection, gutter }) => [projection?.element, gutter]));
   let hovered: HTMLElement | undefined;
@@ -534,11 +547,10 @@ function trackProjectedHover(contents: HTMLElement, blocks: PreviewBlock[]) {
 
   contents.addEventListener('pointerover', (event) => {
     if (event.pointerType === 'touch' || !(event.target instanceof Element)) return;
-    const row = event.target.closest<HTMLElement>('[data-gmr-code-line], [data-gmr-source-row]');
-    const source = row ?? (event.target.closest('pre[data-gmr-code-listing], table')
-      ? undefined
-      : event.target.closest<HTMLLIElement>('li[data-gmr-list-item]'));
-    show(gutters.get(source ?? undefined));
+    const row = event.target.closest<HTMLElement>('[data-gmr-code-line], [data-gmr-source-row], [data-gmr-residual-line]');
+    const insideListing = event.target.closest('pre[data-gmr-code-listing], table');
+    const source = row ?? (!insideListing ? event.target.closest<HTMLLIElement>('li[data-gmr-list-item]') : null);
+    show(gutters.get(source ?? undefined) ?? (!insideListing && !row ? fallback?.gutter : undefined));
   });
   contents.addEventListener('pointerleave', () => show());
 }
@@ -636,6 +648,126 @@ function setRangeExtent(gutter: PreviewBlock, rangeAvailable: boolean) {
   gutter.gutter.hidden = true;
 }
 
+function recordCoverage(covered: Record<Side, Set<number>>, gutter: PreviewBlock) {
+  for (const { side, block } of gutter.blocks) {
+    for (let line = block.startLine; line <= block.endLine; line++) covered[side].add(line);
+  }
+}
+
+function blankPlacement(contents: HTMLElement, before?: HTMLElement, after?: HTMLElement) {
+  if (!before) {
+    const first = contents.firstChild;
+    return (blank: HTMLElement) => contents.insertBefore(blank, first);
+  }
+  if (!after) return (blank: HTMLElement) => contents.append(blank);
+  for (let left: HTMLElement | null = before; left && left !== contents; left = left.parentElement) {
+    const right = left.nextElementSibling;
+    if (!right?.contains(after)) continue;
+    if (left instanceof HTMLLIElement && right instanceof HTMLLIElement) {
+      return (blank: HTMLElement) => left.append(blank);
+    }
+    if (left.parentElement === contents || left.parentElement?.matches('li, blockquote')) {
+      return (blank: HTMLElement) => right.before(blank);
+    }
+  }
+  return undefined;
+}
+
+function mountUnpositionedActions(
+  row: HTMLElement,
+  cell: HTMLElement,
+  source: GutterSource,
+  alternate: GutterSource | undefined,
+  covered: Record<Side, Set<number>>,
+  barriers: RangeBarriers,
+) {
+  const remaining: GutterSource[] = [];
+  for (const { side, block } of alternate ? [source, alternate] : [source]) {
+    const anchors = new Map(block.anchors.map((anchor) => [anchor.line, anchor]));
+    for (let line = block.startLine; line <= block.endLine; line++) {
+      if (!covered[side].has(line) && !barriers[side].has(line)) {
+        remaining.push(lineSource(side, { line, anchor: anchors.get(line) }));
+      }
+    }
+  }
+  if (!remaining.length) return undefined;
+  const gutter = mountGutter(row, cell, remaining[0]);
+  gutter.blocks = remaining;
+  gutter.gutter.dataset.gmrUnpositionedActions = '';
+  gutter.gutter.classList.add('gmr-unpositioned-actions');
+  setRangeExtent(gutter, false);
+  return gutter;
+}
+
+function mountResidualBlankGutters(
+  row: HTMLElement,
+  cell: HTMLElement,
+  contents: HTMLElement,
+  source: GutterSource,
+  alternate: GutterSource | undefined,
+  projected: PreviewBlock[],
+  covered: Record<Side, Set<number>>,
+  build: PreviewBuild,
+) {
+  const gutters: PreviewBlock[] = [];
+  const { nativeLines, rangeBarriers } = build;
+  const { side, block } = source;
+
+  function nativeBlank({ side, block }: GutterSource, number: number) {
+    if (number < block.startLine || number > block.endLine || covered[side].has(number)
+      || rangeBarriers[side].has(number)) return undefined;
+    const native = nativeLines.get(lineKey(side, number));
+    const text = native?.content?.textContent?.replace(/\r?\n$/, '');
+    return typeof text === 'string' && /^[ \t]*$/.test(text) ? native ?? undefined : undefined;
+  }
+
+  const oldByRow = new Map<HTMLElement, NativeLine>();
+  if (alternate) {
+    for (let number = alternate.block.startLine; number <= alternate.block.endLine; number++) {
+      const native = nativeBlank(alternate, number);
+      // A Unified context line uses the same native diff row for both sides.
+      if (native) oldByRow.set(native.row, native);
+    }
+  }
+  const anchors = new Map(block.anchors.map((anchor) => [anchor.line, anchor]));
+  for (let index = 0; index <= projected.length; index++) {
+    const before = projected[index - 1];
+    const after = projected[index];
+    const start = before ? before.source.block.endLine + 1 : block.startLine;
+    const end = after ? after.source.block.startLine - 1 : block.endLine;
+    if (start > end) continue;
+    const natives: NativeLine[] = [];
+    for (let number = start; number <= end; number++) {
+      const native = nativeBlank(source, number);
+      if (!native) break;
+      natives.push(native);
+    }
+    // Place only gaps with fully verified whitespace and a definite
+    // rendered position. Other source lines retain the native Raw view.
+    if (natives.length !== end - start + 1) continue;
+    const place = blankPlacement(contents, before?.projection?.element, after?.projection?.element);
+    if (!place) continue;
+    for (const native of natives) {
+      const spacer = element('span', 'gmr-residual-blank');
+      spacer.dataset.gmrResidualLine = String(native.number);
+      spacer.setAttribute('aria-hidden', 'true');
+      spacer.hidden = true;
+      place(spacer);
+      const old = oldByRow.get(native.row);
+      const gutter = mountGutter(row, cell, lineSource(side, { line: native.number, anchor: anchors.get(native.number) }),
+        old ? lineSource('old', { line: old.number }) : undefined);
+      gutter.projection = { element: spacer, kind: 'blank' };
+      gutter.gutter.dataset.gmrResidualGutter = String(native.number);
+      gutter.gutter.classList.add('gmr-row-gutter');
+      if (anchors.has(native.number)) gutter.gutter.classList.add('gmr-row-changed');
+      gutter.hideWithoutActions = true;
+      gutter.gutter.hidden = true;
+      gutters.push(gutter);
+    }
+  }
+  return gutters;
+}
+
 function mountBlock(
   row: HTMLElement,
   build: PreviewBuild,
@@ -679,29 +811,28 @@ function mountBlock(
   const alternateItems = other?.listItems ?? [];
   const aligned = listItems.length === alternateItems.length
     && listItems.every((item, index) => item.depth === alternateItems[index].depth);
-  const assigned = new Set<string>();
+  const covered = { old: new Set<number>(), new: new Set<number>() };
   const itemGutters: PreviewBlock[] = [];
   const itemDepths = new Map(listItems.map((item) => [item.id, item.depth]));
   const codeGutters = mountCodeGutters(row, cell, contents, markdownBlock, side, itemDepths, other);
   const rowGutters = mountSourceRows(row, cell, contents, markdownBlock, side, itemDepths, other);
   const lineGutters = [...codeGutters, ...rowGutters];
-  for (const gutter of lineGutters) {
-    for (const entry of gutter.blocks) {
-      for (const anchor of entry.block.anchors) assigned.add(lineKey(anchor.side, anchor.line));
-    }
-  }
-  const residual = ({ side: entrySide, block }: GutterSource): GutterSource => ({
-    side: entrySide,
-    block: { ...block, anchors: block.anchors.filter((anchor) =>
-      !assigned.has(lineKey(anchor.side, anchor.line)) && !rangeBarriers[anchor.side].has(anchor.line)) },
+  for (const gutter of lineGutters) recordCoverage(covered, gutter);
+  const residual = ({ side, block }: GutterSource, endLine = block.endLine): GutterSource => ({
+    side,
+    block: { ...block, endLine, anchors: block.anchors.filter((anchor) => anchor.line <= endLine
+      && !covered[side].has(anchor.line) && !rangeBarriers[side].has(anchor.line)) },
   });
-  const projectedStarts = new Set([
-    ...(markdownBlock.codeListings?.map((listing) => listing.startLine) ?? []),
-    ...rowGutters.map((gutter) => gutter.source.block.startLine),
-  ]);
-  const beforeProjection = (start: number, end: number) => {
+  const projectedStarts = { old: new Set<number>(), new: new Set<number>() };
+  for (const listing of markdownBlock.codeListings ?? []) projectedStarts[side].add(listing.startLine);
+  for (const listing of other?.codeListings ?? []) projectedStarts.old.add(listing.startLine);
+  const itemStarts = { old: new Set<number>(), new: new Set<number>() };
+  for (const item of listItems) itemStarts[side].add(item.startLine);
+  for (const item of alternateItems) itemStarts.old.add(item.startLine);
+  const beforeProjection = (side: Side, start: number, end: number, item = false) => {
     for (let line = start; line <= end; line++) {
-      if (projectedStarts.has(line)) return line - 1;
+      if (covered[side].has(line) || projectedStarts[side].has(line)
+        || rangeBarriers[side].has(line) || (item && line > start && itemStarts[side].has(line))) return line - 1;
     }
     return end;
   };
@@ -709,44 +840,49 @@ function mountBlock(
   for (const [index, item] of listItems.entries()) {
     const itemElement = listElements.get(item.id);
     if (!itemElement) continue;
-    const ownEnd = beforeProjection(item.startLine, item.ownEndLine);
+    const ownEnd = beforeProjection(side, item.startLine, item.ownEndLine, true);
     // Its first line already has a projected gutter at the same position.
-    // Any remaining comments are still available in the block gutter.
     if (ownEnd < item.startLine) continue;
-    const itemAlternate = aligned ? { side: 'old' as const, block: alternateItems[index] } : undefined;
-    const itemSource = residual({ side, block: item });
-    const gutter = mountGutter(row, cell, itemSource, itemAlternate ? residual(itemAlternate) : undefined, ownEnd);
+    const oldItem = aligned ? alternateItems[index] : undefined;
+    const oldEnd = oldItem ? beforeProjection('old', oldItem.startLine, oldItem.ownEndLine, true) : undefined;
+    const itemAlternate = oldItem && oldEnd !== undefined && oldEnd >= oldItem.startLine
+      ? residual({ side: 'old', block: oldItem }, oldEnd)
+      : undefined;
+    const itemSource = residual({ side, block: item }, ownEnd);
+    const gutter = mountGutter(row, cell, itemSource, itemAlternate);
     gutter.gutter.classList.add('gmr-item-gutter');
     if (itemSource.block.anchors.length) gutter.gutter.classList.add('gmr-item-changed');
     gutter.gutter.dataset.gmrItemGutter = item.id;
     gutter.projection = { element: itemElement, kind: 'item' };
     gutter.depth = item.depth;
     itemGutters.push(gutter);
-    for (const entry of gutter.blocks) {
-      for (const anchor of entry.block.anchors) assigned.add(lineKey(anchor.side, anchor.line));
-    }
+    recordCoverage(covered, gutter);
   }
 
   const projected = [...itemGutters, ...lineGutters];
-  trackProjectedHover(contents, projected);
-  const blockEnd = beforeProjection(markdownBlock.startLine, markdownBlock.endLine);
-  const primary = mountGutter(row, cell, residual(source), alternate ? residual(alternate) : undefined,
-    Math.max(markdownBlock.startLine, blockEnd));
-  setRangeExtent(primary, blockEnd >= markdownBlock.startLine);
-  primary.hideWithoutActions ||= projected.length > 0;
-  primary.gutter.hidden = primary.hideWithoutActions;
   if (itemGutters.length) cell.classList.add('gmr-list-cell');
   if (markdownBlock.codeListings?.length) cell.classList.add('gmr-code-cell');
   if (rowGutters.length) cell.classList.add('gmr-source-cell');
-  if (primary.hideWithoutActions) {
-    primary.gutter.classList.add('gmr-list-residual');
-  } else {
-    cell.insertBefore(primary.gutter, contents);
-  }
-  // Keep the focus order aligned with the visible source order, including nested listings.
   projected.sort((a, b) => a.source.block.startLine - b.source.block.startLine);
-  for (const block of projected) cell.insertBefore(block.gutter, primary.gutter);
-  blocks.push(...projected, primary);
+  if (projected.length) {
+    const blanks = mountResidualBlankGutters(row, cell, contents, source, alternate, projected, covered, build);
+    for (const gutter of blanks) recordCoverage(covered, gutter);
+    projected.push(...blanks);
+    projected.sort((a, b) => a.source.block.startLine - b.source.block.startLine);
+    for (const block of projected) cell.append(block.gutter);
+    const fallback = mountUnpositionedActions(row, cell, source, alternate, covered, rangeBarriers);
+    trackProjectedHover(contents, projected, fallback);
+    blocks.push(...projected);
+    if (fallback) blocks.push(fallback);
+    return;
+  }
+
+  const blockEnd = beforeProjection(side, markdownBlock.startLine, markdownBlock.endLine);
+  const primary = mountGutter(row, cell, residual(source), alternate ? residual(alternate) : undefined,
+    Math.max(markdownBlock.startLine, blockEnd));
+  setRangeExtent(primary, blockEnd >= markdownBlock.startLine);
+  cell.insertBefore(primary.gutter, contents);
+  blocks.push(primary);
 }
 
 function observeProjectedGutters(blocks: PreviewBlock[]) {
@@ -1085,12 +1221,13 @@ function makePreview(
   file: MarkdownFile,
   data: MarkdownRow[],
   anchors: LineAnchor[],
+  nativeLines: Map<string, NativeLine | null>,
 ): Preview {
   const before = uiElement('div', 'gmr-preview');
   const after = uiElement('div', 'gmr-preview gmr-preview-after');
   before.dataset.gmrPreview = native.split ? 'split' : 'unified';
   after.dataset.gmrPreviewAfter = '';
-  const build: PreviewBuild = { blocks: [], media: [], rangeBarriers: getRangeBarriers(data) };
+  const build: PreviewBuild = { blocks: [], media: [], rangeBarriers: getRangeBarriers(data), nativeLines };
 
   for (const pair of data) {
     const row = element('div', 'gmr-row');
@@ -1202,7 +1339,7 @@ function primeRapidToggle(
   return moveRapidToggle(control, file, target);
 }
 
-function revealNativeLine(preview: Preview, block: PreviewBlock, line: NativeLine, action: Action['kind']) {
+function revealNativeLine(preview: Preview, block: PreviewBlock, line: NativeLine, action: Action['kind'], opened = false) {
   // Keep the GitLab grid and Vue forms mounted. Only move our rendered rows so that
   // the opened native line and form appear immediately below the selected block.
   undoSelection(preview);
@@ -1214,7 +1351,7 @@ function revealNativeLine(preview: Preview, block: PreviewBlock, line: NativeLin
     block,
     action,
     deadline: performance.now() + 1_500,
-    opened: false,
+    opened,
   };
   if (block.projection) block.gutter.classList.add('gmr-source-active');
   highlightProjectedRow(block, 'active', true);
@@ -1264,14 +1401,51 @@ function activeNote(file: NativeFile, line: NativeLine, action: Action['kind']) 
   return nativeNoteCell(file, line)?.querySelector('textarea, form, [contenteditable="true"]') ? discussion : null;
 }
 
-function hasRawDraftOnHiddenLine(preview: Preview, lines: Map<string, NativeLine | null>) {
-  for (const line of lines.values()) {
-    if (!line || !preview.rangeBarriers[line.side].has(line.number)) continue;
-    const editors = nativeNoteCell(preview.native, line)?.querySelectorAll<HTMLElement>('textarea, [contenteditable="true"]');
-    if (editors && [...editors].some((editor) => editor.getClientRects().length > 0
-      && getComputedStyle(editor).visibility !== 'hidden')) return true;
+function isOpenDraftControl(control: HTMLElement, row: HTMLElement) {
+  if (getComputedStyle(control).visibility !== 'visible') return false;
+  for (let node: HTMLElement | null = control; node && node !== row; node = node.parentElement) {
+    if (node.matches('[hidden], [aria-hidden="true"], [inert]') || getComputedStyle(node).display === 'none') return false;
   }
-  return false;
+  // Our projection can hide an entire native row. The editor still exists and
+  // must count even when the row is concealed by the extension.
+  return !row.matches('[hidden], [aria-hidden="true"], [inert]');
+}
+
+function nativeDraftProjection(preview: Preview, lines: Map<string, NativeLine | null>) {
+  const file = preview.native;
+  const selector = file.flavor === 'rapid' ? ':scope > tbody > ' + rapidNoteRow : ':scope > ' + classicNoteRow;
+  let draftCell: Element | undefined;
+  for (const row of file.grid.querySelectorAll<HTMLElement>(selector)) {
+    const cells = file.split ? [...row.children] : [row];
+    for (const cell of cells) {
+      const composers = new Set<Element>();
+      // GitLab's own Preview tab hides the editor while keeping its form open.
+      for (const form of cell.querySelectorAll<HTMLElement>(newDiscussionComposer)) {
+        if (isOpenDraftControl(form, row)) composers.add(form);
+      }
+      for (const editor of cell.querySelectorAll<HTMLElement>(draftEditorSelector)) {
+        if (editor.matches(':disabled, [readonly], [aria-readonly="true"]') || !isOpenDraftControl(editor, row)) continue;
+        if (editor.closest(existingDiscussionEditor)) {
+          const value = editor instanceof HTMLTextAreaElement ? editor.value : editor.textContent;
+          if (!value?.trim()) continue;
+        }
+        const composer = editor.closest(draftComposerSelector) ?? editor.closest('form');
+        composers.add(composer && cell.contains(composer) ? composer : cell);
+      }
+      if (!composers.size) continue;
+      if (draftCell || composers.size > 1) return { requiresRaw: true };
+      draftCell = cell;
+    }
+  }
+  if (!draftCell) return { requiresRaw: false };
+
+  let draft: ProjectedDraft | undefined;
+  for (const line of lines.values()) {
+    if (!line || nativeNoteCell(file, line) !== draftCell || preview.rangeBarriers[line.side].has(line.number)) continue;
+    const block = gutterForLine(preview.blocks, line);
+    if (block && (!draft || line.side === block.source.side)) draft = { line, block };
+  }
+  return { requiresRaw: !draft, draft };
 }
 
 function sameNativeHunk(file: NativeFile, start: NativeLine, end: NativeLine) {
@@ -1418,7 +1592,7 @@ function paintRange(preview: Preview, anchor?: PreviewBlock, focus?: PreviewBloc
   const second = focus?.source ?? first;
   for (const block of preview.blocks) {
     const { block: data, side } = block.source;
-    const selected = Boolean(first && second && side === first.side && second.side === first.side
+    const selected = Boolean(!block.rangeHandle.hidden && first && second && side === first.side && second.side === first.side
       && data.startLine <= Math.max(first.block.endLine, second.block.endLine)
       && data.endLine >= Math.min(first.block.startLine, second.block.startLine));
     block.gutter.classList.toggle('gmr-range-selected', selected);
@@ -1630,15 +1804,15 @@ function connectRangeControls(preview: Preview, schedule: () => void) {
   }
 }
 
-function revealNativeDraft(preview: Preview, lines: Map<string, NativeLine | null>) {
-  if (preview.selected) return;
-  for (const line of lines.values()) {
-    if (!line || !activeNote(preview.native, line, 'comment')) continue;
-    const block = gutterForLine(preview.blocks, line);
-    if (!block) continue;
-    revealNativeLine(preview, block, line, 'comment');
+function revealNativeDraft(preview: Preview, draft?: ProjectedDraft) {
+  if (!draft) return;
+  const selected = preview.selected;
+  if (selected?.action === 'comment' && selected.target.side === draft.line.side
+      && selected.target.number === draft.line.number && selected.block === draft.block) {
+    selected.opened = true;
     return;
   }
+  revealNativeLine(preview, draft.block, draft.line, 'comment', true);
 }
 
 function syncSelection(preview: Preview, lines: Map<string, NativeLine | null>) {
@@ -1678,10 +1852,12 @@ function syncBlocks(preview: Preview, lines: Map<string, NativeLine | null>, sch
   for (const block of preview.blocks) {
     const comments = commentActions(block, lines);
     const discussions = threads.get(block) ?? [];
-    const signature = JSON.stringify([comments, discussions]);
+    const activeBlank = block.projection?.kind === 'blank' && preview.selected?.block === block;
+    const signature = JSON.stringify([comments, discussions, activeBlank]);
     if (signature === block.signature) continue;
     block.signature = signature;
-    block.gutter.hidden = block.hideWithoutActions && comments.length === 0 && discussions.length === 0;
+    block.gutter.hidden = block.hideWithoutActions && !activeBlank && comments.length === 0 && discussions.length === 0;
+    if (block.projection?.kind === 'blank') block.projection.element.hidden = block.gutter.hidden;
     block.controls.replaceChildren();
     for (const actions of [comments, discussions]) {
       if (!actions.length) continue;
@@ -1693,6 +1869,14 @@ function syncBlocks(preview: Preview, lines: Map<string, NativeLine | null>, sch
         trigger.dataset.gmrThread = '';
         trigger.setAttribute('aria-label', 'Open GitLab discussion');
         trigger.append(discussionIcon());
+      }
+      if (block.gutter.hasAttribute('data-gmr-unpositioned-actions')) {
+        const label = actions.length === 1
+          ? (actions === comments ? 'Comment on ' : 'Open discussion on ')
+            + (actions[0].side === 'old' ? 'old' : 'new') + ' source line ' + actions[0].number
+          : actions === comments ? 'Choose a changed source line' : 'Choose a source line discussion';
+        trigger.setAttribute('aria-label', label);
+        trigger.title = label;
       }
       if (actions.length > 1) trigger.setAttribute('aria-expanded', 'false');
       trigger.addEventListener('click', () => selectActions(actions, trigger, (action) =>
@@ -1819,6 +2003,10 @@ function ignoreMutation(mutation: MutationRecord) {
   if (mutation.type === 'childList') {
     const affected = [...mutation.addedNodes, ...mutation.removedNodes];
     return affected.length > 0 && affected.every(isOwn);
+  }
+  if (mutation.attributeName === 'style') {
+    const node = mutation.target;
+    return !(node instanceof HTMLElement && node.closest('.gmr-native-grid') && node.closest(classicNoteRow + ', ' + rapidNoteRow));
   }
   if (mutation.attributeName !== 'class' || !(mutation.target instanceof HTMLElement)) return false;
   const before = new Set((mutation.oldValue ?? '').split(/\s+/).filter((value) => value && !value.startsWith('gmr-')));
@@ -1969,12 +2157,15 @@ function start() {
       const mountedScroll = app ? captureScroll(app) : null;
       const existing = current.files.get(native.card);
       if (existing) disposePreview(existing);
-      const preview = makePreview(live, review, file, data, anchors);
+      const preview = makePreview(live, review, file, data, anchors, lines);
       current.files.set(native.card, preview);
       connectRangeControls(preview, schedule);
-      const visible = !hasRawDraftOnHiddenLine(preview, lines);
-      if (visible) revealNativeDraft(preview, lines);
-      syncBlocks(preview, lines, schedule);
+      const { requiresRaw, draft } = nativeDraftProjection(preview, lines);
+      const visible = !requiresRaw;
+      if (visible) {
+        revealNativeDraft(preview, draft);
+        syncBlocks(preview, lines, schedule);
+      }
       setPreviewVisible(preview, visible);
       restoreScroll(mountedScroll);
     } catch {
@@ -2032,14 +2223,12 @@ function start() {
       }
       const lines = nativeLines(native);
       const verified = nativeChangesMatch(lines, preview.anchors);
-      const visible = view === 'markdown' && card !== link && verified && !native.card.hasAttribute('data-line-range-editing')
-        && !(preview.before.hidden && hasRawDraftOnHiddenLine(preview, lines));
-      if (verified) {
+      const canProject = view === 'markdown' && card !== link && verified && !native.card.hasAttribute('data-line-range-editing');
+      const drafts = canProject && !preview.rangeBusy ? nativeDraftProjection(preview, lines) : undefined;
+      const visible = canProject && !drafts?.requiresRaw;
+      if (visible) {
+        if (preview.before.hidden) revealNativeDraft(preview, drafts?.draft);
         syncBlocks(preview, lines, schedule);
-        if (visible && preview.before.hidden) {
-          revealNativeDraft(preview, lines);
-          syncSelection(preview, lines);
-        }
       }
       setPreviewVisible(preview, visible);
     }
@@ -2066,10 +2255,15 @@ function start() {
     attributeOldValue: true,
     attributeFilter: [
       'class', 'open', 'hidden', 'data-path', 'data-file-data', 'aria-disabled', 'data-collapsed', 'data-line-range-editing',
+      'disabled', 'readonly', 'aria-hidden', 'aria-readonly', 'contenteditable', 'inert', 'style',
     ],
     childList: true,
     subtree: true,
   });
+  document.addEventListener('input', ({ target }) => {
+    if (enabled && target instanceof Element && target.closest('.gmr-native-grid')
+        && target.closest(existingDiscussionEditor)) schedule();
+  }, true);
   window.addEventListener('popstate', schedule);
   window.addEventListener('hashchange', schedule);
   window.addEventListener('keydown', (event) => {

@@ -186,6 +186,11 @@ diff-file:has(.gmr-range-probe) {
   display: none !important;
 }
 
+.gmr-unpositioned-actions {
+  grid-row: 2;
+  cursor: default;
+}
+
 .gmr-item-gutter,
 .gmr-code-gutter,
 .gmr-row-gutter {
@@ -209,11 +214,6 @@ diff-file:has(.gmr-range-probe) {
   background: var(--gmr-change-color);
 }
 
-.gmr-list-residual {
-  grid-row: 2;
-  margin-block-start: 0.125rem;
-}
-
 .gmr-range-handle {
   grid-column: 2;
   justify-self: end;
@@ -232,6 +232,7 @@ diff-file:has(.gmr-range-probe) {
 .gmr-gutter:is(.gmr-range-selected, .gmr-source-active),
 [data-gmr-code-line]:is(.gmr-code-range-selected, .gmr-code-active),
 span[data-gmr-source-row]:is(.gmr-source-range-selected, .gmr-source-active),
+.gmr-residual-blank:is(.gmr-source-range-selected, .gmr-source-active),
 tr[data-gmr-source-row]:is(.gmr-source-range-selected, .gmr-source-active) > :is(th, td) {
   background: var(--gl-background-color-info-subtle, color-mix(in srgb, Highlight 12%, transparent));
   border-radius: 0.25rem;
@@ -300,12 +301,32 @@ tr[data-gmr-source-row]:is(.gmr-source-range-selected, .gmr-source-active) > :is
   color: var(--gmr-syntax-meta);
 }
 
-.gmr-markdown > :first-child {
+.gmr-markdown > :nth-child(1 of :not(.gmr-residual-blank[hidden])) {
   margin-block-start: 0;
 }
 
-.gmr-markdown > :last-child {
+.gmr-markdown > :nth-last-child(1 of :not(.gmr-residual-blank[hidden])) {
   margin-block-end: 0;
+}
+
+.gmr-residual-blank {
+  display: block;
+  block-size: 1lh;
+}
+
+.gmr-residual-blank[hidden] {
+  display: none;
+}
+
+.gmr-markdown :is(li, blockquote) > :has(+ .gmr-residual-blank:not([hidden])),
+.gmr-markdown > :has(+ .gmr-residual-blank:not([hidden])) {
+  margin-block-end: 0;
+}
+
+.gmr-markdown :is(li, blockquote) > .gmr-residual-blank:not([hidden]) + *,
+.gmr-markdown > .gmr-residual-blank:not([hidden]) + *,
+.gmr-markdown li:has(> .gmr-residual-blank:not([hidden]):last-child) + li > :first-child {
+  margin-block-start: 0;
 }
 
 .gmr-media-output {

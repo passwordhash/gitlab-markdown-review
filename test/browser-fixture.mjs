@@ -278,13 +278,36 @@ const rawSymbols = {
   old: ['# Raw markers', '', '- Previous Markdown bullet'],
   changes: { 3: '+ Literal Markdown bullet' },
 };
+const checklistSpacing = {
+  path: 'docs/checklist-spacing.md',
+  old: [
+    ...guide.old.slice(0, 26), '',
+    '1. Open the release ticket.',
+    '2. Check the staging dashboard.',
+    '3. Record the release owner.',
+    '4. Send the rollout summary.',
+    ' ',
+    'Keep a copy of the previous checklist.', '',
+    '1. Review the test notes.',
+    '2. Confirm the monitoring window.', '',
+    'Archive the latest test record.',
+  ],
+  changes: {
+    28: '1. Open the change ticket.',
+    29: '2. Check the canary dashboard.',
+    30: '3. Record the on-call owner.',
+    31: '4. Send the final rollout summary.',
+    32: '',
+    36: '2. Confirm the watch window.',
+  },
+};
 const unavailable = {
   path: 'docs/unavailable.md',
   old: ['# Unavailable document', '', 'Old unavailable line'],
   changes: { 3: 'New unavailable line' },
   unavailable: true,
 };
-const files = [readme, guide, newGuide, codeAndLists, listingGuide, sourceRowsGuide, mediaGuide, rawSymbols, collapsed, regular, unavailable];
+const files = [readme, guide, newGuide, codeAndLists, listingGuide, sourceRowsGuide, mediaGuide, rawSymbols, checklistSpacing, collapsed, regular, unavailable];
 const mergeFiles = files.map((file) => file !== readme ? file : {
   ...file,
   old: file.old.map((line, i) => i === 3 ? 'Second synthetic old sentence' : line),

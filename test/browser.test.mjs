@@ -399,6 +399,33 @@ test('Split opens the exact native lines on both sides and retains a draft acros
       { type: 'comment', file: 'docs/handbook.md', location: 'old:4' },
       { type: 'comment', file: 'docs/handbook.md', location: 'new:4' },
     ]);
+    const secondDraft = card.locator('[data-testid="notes-holder"] .discussion-form-container').nth(1);
+    await preview(card).waitFor({ state: 'hidden' });
+    await draft.waitFor();
+    const secondEditor = secondDraft.getByRole('textbox', { name: 'Write a comment' });
+    await secondEditor.fill('Keep this draft on its native Preview tab');
+    await secondEditor.evaluate((editor) => {
+      // GitLab's native Preview tab hides Write without unmounting the composer.
+      const write = document.createElement('div');
+      write.className = 'md-write-holder';
+      write.style.display = 'none';
+      const preview = document.createElement('div');
+      preview.className = 'md-preview-holder';
+      preview.textContent = editor.value;
+      editor.replaceWith(write, preview);
+      write.append(editor);
+    });
+    await view(page).click();
+    await waitForView(page, false);
+    await view(page).click();
+    await preview(sourceRowsGuide(page)).waitFor();
+    assert.equal(await preview(card).isVisible(), false);
+    assert.equal(await secondDraft.locator('.md-preview-holder').isVisible(), true);
+    assert.equal(await secondDraft.locator('textarea').inputValue(), 'Keep this draft on its native Preview tab');
+    await secondDraft.getByRole('button', { name: 'Cancel' }).click();
+    await preview(card).waitFor();
+    await draft.waitFor();
+    assert.equal(await draft.inputValue(), 'Draft survives switching to Raw');
 
     await card.locator('[data-gmr-thread]').first().click();
     await card.getByText('Existing GitLab comment').waitFor();
@@ -411,6 +438,87 @@ test('Split opens the exact native lines on both sides and retains a draft acros
     await page.close();
   }
 });
+
+for (const [origin, renderer] of [[hosts[1], 'Classic Split'], [hosts[2], 'Rapid Inline']]) {
+  test(`${renderer} keeps only the file with multiple native drafts in Raw until one draft is closed`, async () => {
+    const page = await openMr(origin);
+    try {
+      const card = sourceRowsGuide(page);
+      const independent = handbook(page);
+      const withoutDrafts = listingGuide(page);
+      const draftAt = (fileCard, line) => fileCard.locator('.discussion-form-container, [data-discussion-row] form')
+        .filter({ has: page.getByText(`Comment on line ${line}`, { exact: true }) });
+      const editorOf = (draft) => draft.getByRole('textbox', { name: 'Write a comment' });
+      const drafts = [
+        { fileCard: card, line: 7, text: 'Record the old health checks.' },
+        { fileCard: card, line: 8, text: 'Confirm the canary start time.' },
+        { fileCard: independent, line: 4, text: 'Keep the handbook draft open.' },
+      ];
+
+      await preview(card).getByRole('table').first().waitFor();
+      await view(page).click();
+      await waitForView(page, false);
+      for (const { fileCard, line, text } of drafts) {
+        if (origin === hosts[2]) {
+          await fileCard.locator(`td.rd-line-number[data-position="new"][data-change="added"] a[data-line-number="${line}"]`).hover();
+          await fileCard.locator('[data-new-discussion-toggle]').click();
+        } else {
+          await fileCard.locator(`[data-fixture-line="${line}"][data-fixture-side="new"]`)
+            .getByRole('button', { name: 'Add a comment to this line' }).click();
+        }
+        await editorOf(draftAt(fileCard, line)).fill(text);
+      }
+      const nativeThread = origin === hosts[2]
+        ? independent.getByTestId('gutter-avatar')
+        : independent.locator('[data-native-thread="8"] img');
+      await nativeThread.click();
+      const discussion = independent.locator('[data-testid="notes-holder"], [data-discussion-row]')
+        .filter({ hasText: 'Existing GitLab comment' });
+      await discussion.evaluate((holder) => {
+        const cell = holder.lastElementChild;
+        if (holder.children.length === 1 && holder.matches('.diff-grid-comments')) {
+          holder.prepend(document.createElement('div'));
+        }
+        const reply = document.createElement('div');
+        reply.dataset.testid = 'reply-wrapper';
+        const openReply = document.createElement('textarea');
+        openReply.setAttribute('aria-label', 'Empty reply');
+        reply.append(openReply);
+        const readOnly = document.createElement('textarea');
+        readOnly.setAttribute('aria-label', 'Read-only comment preview');
+        readOnly.readOnly = true;
+        readOnly.value = 'Existing comment';
+        cell.append(reply, readOnly);
+      });
+      await discussion.getByRole('textbox', { name: 'Empty reply' }).waitFor();
+      await discussion.getByRole('textbox', { name: 'Read-only comment preview' }).waitFor();
+
+      await view(page).click();
+      await waitForView(page, true);
+      await preview(withoutDrafts).waitFor();
+      assert.equal(await preview(card).isVisible(), false, 'the file with two native drafts stays in Raw');
+      assert.equal(await card.locator('[data-native-grid] :is(.line_holder,[data-hunk-lines])').first().isVisible(), true);
+      for (const { fileCard, line, text } of drafts) {
+        const editor = editorOf(draftAt(fileCard, line));
+        await editor.waitFor();
+        assert.equal(await editor.inputValue(), text);
+      }
+
+      const closed = draftAt(card, 7);
+      await closed.getByRole('button', { name: 'Cancel' }).click();
+      await closed.waitFor({ state: 'detached' });
+      await preview(card).waitFor();
+      assert.equal(await card.locator('[data-native-grid] :is(.line_holder,[data-hunk-lines]):visible').count(), 0);
+      for (const { fileCard, line, text } of drafts.slice(1)) {
+        const editor = editorOf(draftAt(fileCard, line));
+        await editor.waitFor();
+        assert.equal(await editor.inputValue(), text);
+      }
+    } finally {
+      await page.close();
+    }
+  });
+}
 
 test('native layout control switches the rendered layout and direct line links remain visible', async () => {
   const page = await openMr(hosts[0], deepLink);
@@ -1072,15 +1180,14 @@ test('nested and ordered items have their own visible gutter and exact old or ne
       await card.getByRole('button', { name: 'Cancel' }).click();
       await composer.waitFor({ state: 'hidden' });
 
-      const looseList = card.locator('.gmr-cell').filter({ hasText: 'Recheck the safety switch.' });
-      const blankComment = looseList.locator('.gmr-gutter:not([data-gmr-item-gutter]) [data-gmr-comment]');
+      const blankComment = plusForLine(card, 'new', '53');
       const itemComment = plusForLine(card, 'new', '52');
       await blankComment.scrollIntoViewIfNeeded();
-      const [blankBox, itemBox] = await Promise.all([blankComment.boundingBox(), itemComment.boundingBox()]);
-      assert.ok(blankBox && itemBox && (
-        blankBox.x + blankBox.width <= itemBox.x || itemBox.x + itemBox.width <= blankBox.x
-        || blankBox.y + blankBox.height <= itemBox.y || itemBox.y + itemBox.height <= blankBox.y
-      ), 'the residual changed blank does not cover the neighboring item comment action');
+      const [blankBox, itemBox, nextItemBox] = await Promise.all([
+        blankComment.boundingBox(), itemComment.boundingBox(), numberGutter(card, 'new', '54').boundingBox(),
+      ]);
+      assert.ok(blankBox && itemBox && nextItemBox && itemBox.y + itemBox.height <= blankBox.y && blankBox.y < nextItemBox.y,
+        'the residual changed blank has its own gutter between the surrounding list items');
       await clickComment(blankComment);
       await composer.waitFor();
       assert.equal((await clickedAnchors(page)).at(-1).location, 'new:53');
@@ -1105,6 +1212,62 @@ test('a range across parent and nested list items reaches GitLab as one native r
       ]);
       assert.equal(await card.getByText('Comment on lines 7–9', { exact: true }).isVisible(), true);
       assert.equal(await card.locator('[data-native-grid] :is(.line_holder,[data-hunk-lines]):visible').count(), 0);
+    } finally {
+      await page.close();
+    }
+  }
+});
+
+test('ordered list gutters leave only the exact changed separator after the items', async () => {
+  const path = 'docs/checklist-spacing.md';
+  for (const origin of [hosts[1], hosts[2]]) {
+    const page = await openMr(origin);
+    try {
+      const card = file(page, path);
+      const cells = preview(card).locator('.gmr-cell');
+      const candidate = cells.filter({ hasText: 'Open the change ticket.' }).getByRole('list');
+      await candidate.waitFor();
+      assert.equal(await candidate.getByRole('listitem').count(), 4);
+      for (const side of ['old', 'new']) {
+        const cell = cells.filter({ hasText: side === 'old' ? 'Open the release ticket.' : 'Open the change ticket.' });
+        const listGutters = cell.locator(`[data-gmr-range][data-gmr-side="${side}"]:visible`);
+        assert.deepEqual(await listGutters.evaluateAll((controls) => controls.map((control) => control.dataset.gmrRange)),
+          ['28', '29', '30', '31', '32']);
+        const separator = numberGutter(card, side, '32');
+        assert.equal(await separator.textContent(), '32');
+        assert.equal(await separator.getAttribute('aria-label'), `${side === 'old' ? 'Old' : 'New'} source line 32`);
+        for (const line of ['28', '29', '30', '31', '32']) {
+          assert.equal(await plusForLine(card, side, line).count(), 1);
+        }
+      }
+      assert.equal(await card.locator('[data-gmr-range="28-32"]:visible').count(), 0);
+      const secondCell = cells.filter({ hasText: 'Confirm the watch window.' });
+      assert.deepEqual(await secondCell.locator('[data-gmr-range]:visible').allTextContents(), ['35', '36']);
+      const secondActions = secondCell.locator('[data-gmr-comment]');
+      assert.deepEqual(await secondActions.evaluateAll((controls) => controls.map((control) =>
+        control.closest('.gmr-gutter').querySelector('[data-gmr-range]')?.dataset.gmrRange)), ['36']);
+
+      const composer = card.getByRole('textbox', { name: 'Write a comment' });
+      const cancel = card.getByRole('button', { name: 'Cancel' });
+      for (const [side, line] of [['new', '29'], ['old', '32'], ['new', '32']]) {
+        await clickComment(plusForLine(card, side, line));
+        await composer.waitFor();
+        assert.equal(await card.getByText(`Comment on line ${line}`, { exact: true }).isVisible(), true);
+        assert.deepEqual((await clickedAnchors(page)).at(-1), { type: 'comment', file: path, location: `${side}:${line}` });
+        await cancel.click();
+        await composer.waitFor({ state: 'hidden' });
+      }
+      for (const side of ['old', 'new']) {
+        const item = numberGutter(card, side, '30');
+        const separator = numberGutter(card, side, '32');
+        if (side === 'old') await dragLineRange(page, separator, item);
+        else assert.equal(await dragThroughGutter(page, plusForLine(card, side, '30'), separator), true);
+        await composer.waitFor();
+        assert.deepEqual((await page.evaluate(() => window.nativeRanges)).at(-1), { side, start: 30, end: 32, file: path });
+        assert.equal(await card.getByText('Comment on lines 30–32', { exact: true }).isVisible(), true);
+        await cancel.click();
+        await composer.waitFor({ state: 'hidden' });
+      }
     } finally {
       await page.close();
     }
