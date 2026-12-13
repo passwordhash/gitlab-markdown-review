@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { buildMarkdownRows, loadMarkdownFile, loadMarkdownReview, loadNativeMarkdownReview } from '../src/diff';
+import { buildMarkdownRows, isGitLabAssetUrl, loadMarkdownFile, loadMarkdownReview, loadNativeMarkdownReview } from '../src/diff';
 
 test('preserves complete table, multiline paragraph, and fence with exact changed lines', () => {
   const before = [
@@ -17,12 +17,84 @@ test('preserves complete table, multiline paragraph, and fence with exact change
   const rows = buildMarkdownRows(before, after, patch);
   assert.deepEqual(rows.map(row => row.kind), ['context', 'change', 'change', 'change', 'context']);
   assert.deepEqual(rows[1].old?.anchors, [{ side: 'old', line: 4, text: 'paragraph.' }]);
-  assert.match(rows[1].current?.html ?? '', /A short\n<strong>paragraph<\/strong>/);
+  assert.match(rows[1].current?.html ?? '', /A short<\/span>\n<span data-gmr-source-row="prose:2"><strong>paragraph<\/strong>/);
   assert.equal(rows[2].old?.startLine, 6);
   assert.equal(rows[2].old?.endLine, 9);
   assert.match(rows[2].current?.html ?? '', /<table>[\s\S]*<td>new<\/td>[\s\S]*<\/table>/);
   assert.deepEqual(rows[2].current?.anchors.map(anchor => anchor.line), [8, 9]);
-  assert.match(rows[3].current?.html ?? '', /<pre><code class="hljs language-sh"><span class="hljs-built_in">echo<\/span> new/);
+  assert.match(rows[3].current?.html ?? '', /<code class="hljs language-sh"><span data-gmr-code-line="1:1"><span class="hljs-built_in">echo<\/span> new/);
+});
+
+test('projects exact semantic table rows while retaining hidden delimiter anchors', () => {
+  const before = '> | Key | Value |\n> | --- | --- |\n> | one | old |\n> | two | keep |\n';
+  const after = before.replace('| --- | --- |', '| :--- | --- |').replace('old', 'new');
+  const patch = '@@ -2,2 +2,2 @@\n-> | --- | --- |\n-> | one | old |\n+> | :--- | --- |\n+> | one | new |\n';
+  const [row] = buildMarkdownRows(before, after, patch);
+  for (const block of [row.old, row.current]) {
+    assert.deepEqual(block?.sourceRows?.map(source => [source.id, source.kind, source.line, source.anchor?.line]), [
+      ['table:1', 'table', 1, undefined], ['table:2', 'table', 3, 3], ['table:3', 'table', 4, undefined],
+    ]);
+    assert.deepEqual(block?.sourceRowBarriers, [2]);
+    assert.deepEqual(block?.anchors.map(anchor => anchor.line), [2, 3]);
+    assert.match(block?.html ?? '', /<thead>\n<tr data-gmr-source-row="table:1">/);
+    assert.match(block?.html ?? '', /<tbody>\n<tr data-gmr-source-row="table:2">/);
+  }
+  assert.equal(row.current?.sourceRows?.[1].anchor?.text, '> | one | new |');
+  assert.match(row.current?.html ?? '', /<th style="text-align:left">Key<\/th>/);
+});
+
+test('projects quote soft and hard breaks with balanced emphasis and an intact one-line link', () => {
+  const before = '> **first\n> second**  \n> [last](https://example.test/)\n';
+  const after = before.replace('second', 'changed');
+  const [row] = buildMarkdownRows(before, after, '@@ -2 +2 @@\n-> second**  \n+> changed**  \n');
+  const { current } = row;
+  assert.deepEqual(current?.sourceRows?.map(source => [source.id, source.line, source.anchor]), [
+    ['prose:1', 1, undefined], ['prose:2', 2, { side: 'new', line: 2, text: '> changed**  ' }], ['prose:3', 3, undefined],
+  ]);
+  assert.match(current?.html ?? '', /<blockquote>\n<p><span data-gmr-source-row="prose:1"><strong>first<\/strong><\/span>\n/);
+  assert.match(current?.html ?? '', /<span data-gmr-source-row="prose:2"><strong>changed<\/strong><\/span><br>\n/);
+  assert.match(current?.html ?? '', /<span data-gmr-source-row="prose:3"><a href="https:\/\/example\.test\/">last<\/a><\/span><\/p>/);
+});
+
+test('projects each proven paragraph in a loose multiline list and keeps list anchors intact', () => {
+  const before = '- Parent **first\n  second**\n\n  Additional paragraph\n  wraps here\n- Next\n';
+  const after = before.replace('second', 'new').replace('wraps here', 'edited here');
+  const patch = '@@ -2 +2 @@\n-  second**\n+  new**\n@@ -5 +5 @@\n-  wraps here\n+  edited here\n';
+  const [row] = buildMarkdownRows(before, after, patch);
+  assert.deepEqual(row.current?.sourceRows?.map(source => [source.line, source.anchor?.text]), [
+    [1, undefined], [2, '  new**'], [4, undefined], [5, '  edited here'],
+  ]);
+  assert.deepEqual(row.current?.listItems?.[0].anchors.map(anchor => anchor.line), [2, 5]);
+  assert.match(row.current?.html ?? '', /<li data-gmr-list-item="1">\n<p><span data-gmr-source-row="prose:1">/);
+  assert.match(row.current?.html ?? '', /<p><span data-gmr-source-row="prose:3">Additional paragraph<\/span>/);
+});
+
+test('falls back to intact paragraphs when a physical line break is consumed or a link spans rows', () => {
+  const examples = [
+    ['A `code\nspan` here\n', /<code>code span<\/code>/],
+    ['A [cross\nline](https://example.test/) here\n', /<a href="https:\/\/example\.test\/">cross\nline<\/a>/],
+    ['A [label](./page\n"title") rest\n', /<a href=".\/page" title="title">label<\/a>/],
+  ] as const;
+  for (const [source, intactHtml] of examples) {
+    const [row] = buildMarkdownRows(source, source, '');
+    assert.equal(row.current?.sourceRows, undefined, source);
+    assert.match(row.current?.html ?? '', intactHtml);
+  }
+  const [modified] = buildMarkdownRows('A `code\nspan` here\n', 'A `code\nnew` here\n', '@@ -2 +2 @@\n-span` here\n+new` here\n');
+  assert.equal(modified.current?.sourceRows, undefined);
+  assert.deepEqual(modified.current?.anchors, [{ side: 'new', line: 2, text: 'new` here' }]);
+});
+
+test('keeps projected row IDs stable across a preceding source shift', () => {
+  const source = 'First\nnext\n\n| key |\n| --- |\n| value |\n';
+  const shifted = buildMarkdownRows(source, `# Title\n\n${source}`, '@@ -0,0 +1,2 @@\n+# Title\n+\n');
+  const context = shifted.filter(row => row.current?.sourceRows);
+  assert.deepEqual(context.map(row => row.kind), ['context', 'context']);
+  for (const row of context) {
+    assert.deepEqual(row.old?.sourceRows?.map(source => source.id), row.current?.sourceRows?.map(source => source.id));
+    assert.deepEqual(row.old?.sourceRows?.map(source => source.line + 2), row.current?.sourceRows?.map(source => source.line));
+  }
+  assert.deepEqual(context[1].current?.sourceRowBarriers, [7]);
 });
 
 test('maps each changed line to its most specific ordered or nested list item', () => {
@@ -152,8 +224,75 @@ test('preserves changed blank lines inside Markdown code blocks', () => {
   const rows = buildMarkdownRows(before, after, '@@ -3 +3 @@\n-\n+ \n');
   assert.equal(rows.length, 1);
   assert.equal(rows[0].current?.blank, undefined);
-  assert.match(rows[0].current?.html ?? '', /<pre><code class="language-text">first\n \nlast\n/);
+  assert.deepEqual(rows[0].current?.codeListings?.[0].lines.map(line => [line.line, line.html]), [[2, 'first'], [3, ' '], [4, 'last']]);
   assert.deepEqual(rows[0].current?.anchors, [{ side: 'new', line: 3, text: ' ' }]);
+  assert.deepEqual(rows[0].current?.codeListings?.[0].lines[1].anchor, { side: 'new', line: 3, text: ' ' });
+});
+
+test('excludes changed fence markers from listing lines while retaining exact raw anchors', () => {
+  const before = '```sh\nfirst\n\nlast\n```\n';
+  const after = '~~~~bash\nfirst\n\nlast\n~~~~\n';
+  const patch = '@@ -1 +1 @@\n-```sh\n+~~~~bash\n@@ -5 +5 @@\n-```\n+~~~~\n';
+  const [row] = buildMarkdownRows(before, after, patch);
+  for (const block of [row.old, row.current]) {
+    const listing = block?.codeListings?.[0];
+    assert.deepEqual([listing?.startLine, listing?.endLine], [1, 5]);
+    assert.deepEqual(listing?.lines.map(line => [line.id, line.line, line.anchor]), [
+      ['1:1', 2, undefined], ['1:2', 3, undefined], ['1:3', 4, undefined],
+    ]);
+    assert.deepEqual(block?.anchors.map(anchor => anchor.line), [1, 5]);
+  }
+
+  const empty = '```sh\n```\n';
+  const [emptyRow] = buildMarkdownRows(empty, empty.replace('```\n', '`````\n'), '@@ -2 +2 @@\n-```\n+`````\n');
+  assert.deepEqual(emptyRow.current?.codeListings?.[0].lines, []);
+  assert.deepEqual(emptyRow.current?.anchors.map(anchor => anchor.line), [2]);
+});
+
+test('retains exact raw anchors and de-indented body text for nested and indented listings', () => {
+  const before = '- Outer\n  > ~~~python\n  > first = 1\n  >\n  > print(first)\n  > ~~~\n';
+  const after = before.replace('first = 1', 'first = 2');
+  const [nested] = buildMarkdownRows(before, after, '@@ -3 +3 @@\n-  > first = 1\n+  > first = 2\n');
+  const quote = nested.current?.codeListings?.[0];
+  assert.deepEqual([quote?.startLine, quote?.endLine], [2, 6]);
+  assert.deepEqual(quote?.lines.map(line => line.line), [3, 4, 5]);
+  assert.match(quote?.lines[0].html ?? '', /^first = /);
+  assert.deepEqual(quote?.lines[0].anchor, { side: 'new', line: 3, text: '  > first = 2' });
+  assert.equal(quote?.lines[1].html, '');
+
+  const indentedBefore = '    old\n\n\tfinish\n\nAfter\n';
+  const indentedAfter = indentedBefore.replace('old', 'new');
+  const [indented] = buildMarkdownRows(indentedBefore, indentedAfter, '@@ -1 +1 @@\n-    old\n+    new\n');
+  assert.deepEqual(indented.current?.codeListings?.[0].lines.map(line => [line.id, line.line, line.html]), [
+    ['1:1', 1, 'new'], ['1:2', 2, ''], ['1:3', 3, 'finish'],
+  ]);
+  assert.deepEqual(indented.current?.codeListings?.[0].lines[0].anchor, { side: 'new', line: 1, text: '    new' });
+});
+
+test('handles unclosed fences and physical final blanks without introducing copy newlines', () => {
+  const unclosed = '> ~~~~\n> ~~~\n>';
+  const closed = '> ~~~~\n> ~~~\n> ~~~~';
+  const bare = '~~~\nwithout final LF';
+  const context = (source: string) => buildMarkdownRows(source, source, '')[0].current;
+  assert.deepEqual(context(unclosed)?.codeListings?.[0].lines.map(line => [line.line, line.html]), [[2, '~~~'], [3, '']]);
+  assert.deepEqual(context(closed)?.codeListings?.[0].lines.map(line => [line.line, line.html]), [[2, '~~~']]);
+  assert.deepEqual(context('> ```\n>')?.codeListings?.[0].lines.map(line => [line.line, line.html]), [[2, '']]);
+  assert.match(context(unclosed)?.html ?? '', />~~~<\/span>\n<span data-gmr-code-line="1:2"><\/span><\/code>/);
+  assert.match(context(closed)?.html ?? '', />~~~<\/span>\n<\/code>/);
+  assert.match(context(bare)?.html ?? '', />without final LF<\/span><\/code>/);
+});
+
+test('keeps multiline syntax spans balanced and stable across a source shift', () => {
+  const source = '```python\nmessage = """first\n\nlast"""\n```\n';
+  const shifted = buildMarkdownRows(source, `# Title\n\n${source}`, '@@ -0,0 +1,2 @@\n+# Title\n+\n');
+  const last = shifted.at(-1);
+  assert.equal(last?.kind, 'context');
+  assert.deepEqual(last?.old?.codeListings?.[0].lines.map(line => [line.id, line.line]), [['1:1', 2], ['1:2', 3], ['1:3', 4]]);
+  assert.deepEqual(last?.current?.codeListings?.[0].lines.map(line => [line.id, line.line]), [['1:1', 4], ['1:2', 5], ['1:3', 6]]);
+  const lines = last?.current?.codeListings?.[0].lines ?? [];
+  assert.match(lines[0].html, /<span class="hljs-string">.*first<\/span>$/);
+  assert.equal(lines[1].html, '<span class="hljs-string"></span>');
+  assert.match(lines[2].html, /^<span class="hljs-string">last.*<\/span>$/);
 });
 
 test('rejects patch text mismatches, bad counts and changes outside included hunks', () => {
@@ -172,6 +311,68 @@ test('escapes raw HTML and keeps remote images inert', () => {
   assert.match(html, /&lt;svg/);
   assert.match(html, /&lt;b&gt;alt&lt;\/b&gt;/);
   assert.doesNotMatch(html, /<svg|<img|https:\/\/external\.test|href="javascript:/i);
+});
+
+test('keeps unchanged media in context while pinning both previews to the correct fork and document path', () => {
+  const instanceUrl = 'https://gitlab.test/tools';
+  const baseSha = 'a'.repeat(40);
+  const headSha = 'b'.repeat(40);
+  const source = [
+    '![A chart](./assets/chart%20one.png)', '', '![A recording](./play.webm)', '',
+    '[Listen](../sound.wav)', '', '[Inline](../sound.wav) stays ordinary.', '',
+    '![Root image](/docs/uploads/plot.webp)', '',
+  ].join('\n');
+  const rows = buildMarkdownRows(source, source, '', {
+    old: { instanceUrl, projectUrl: `${instanceUrl}/group/docs`, projectId: 7, sha: baseSha, path: 'old/guide.md' },
+    current: { instanceUrl, projectUrl: `${instanceUrl}/fork/docs`, projectId: 8, sha: headSha, path: 'new/guide.md' },
+  });
+  assert.ok(rows.every(row => row.kind === 'context'));
+  assert.ok(rows[0].old?.html.includes(`data-gmr-media-src="${instanceUrl}/group/docs/-/raw/${baseSha}/old/assets/chart%20one.png"`));
+  assert.ok(rows[0].current?.html.includes(`data-gmr-media-src="${instanceUrl}/fork/docs/-/raw/${headSha}/new/assets/chart%20one.png"`));
+  assert.match(rows[1].current?.html ?? '', /<span[^>]+data-gmr-media="video"/);
+  assert.match(rows[2].current?.html ?? '', /<a[^>]+data-gmr-media="audio"/);
+  assert.ok(rows[2].current?.html.includes(`href="${instanceUrl}/fork/docs/-/blob/${headSha}/sound.wav"`));
+  assert.doesNotMatch(rows[3].current?.html ?? '', /data-gmr-media/);
+  assert.ok(rows[4].current?.html.includes(`data-gmr-media-src="${instanceUrl}/fork/docs/-/raw/${headSha}/docs/uploads/plot.webp"`));
+});
+
+test('limits GitLab uploads and pinned raw URLs to the selected local snapshot', () => {
+  const instanceUrl = 'https://gitlab.test/tools';
+  const projectUrl = `${instanceUrl}/group/docs`;
+  const scope = { instanceUrl, projectUrl, projectId: 7, sha: 'a'.repeat(40), path: 'guide.md' };
+  const secret = 'c'.repeat(32);
+  const upload = `${instanceUrl}/-/project/7/uploads/${secret}/photo.png`;
+  const legacy = `${projectUrl}/uploads/${secret}/photo.png`;
+  const raw = `${projectUrl}/-/raw/${scope.sha}/image.png`;
+  for (const url of [upload, legacy, raw]) assert.equal(isGitLabAssetUrl(new URL(url), scope), true);
+  for (const url of [
+    upload.replace('/7/', '/8/'), raw.replace('/tools/', '/'), raw.replace(scope.sha, 'b'.repeat(40)),
+    `${raw}?redirect=1`, `${raw}#section`, raw.replace('image.png', '%2fimage.png'),
+    raw.replace('image.png', '%25252fimage.png'), raw.replace('https://', 'https://actor@'),
+    upload.replace('photo.png', 'nested/photo.png'),
+  ]) assert.equal(isGitLabAssetUrl(new URL(url), scope), false, url);
+
+  const text = `![Uploaded](/uploads/${secret}/photo.png)\n\n![Blob](${projectUrl}/-/blob/${scope.sha}/image.png)\n`;
+  const [uploaded, blob] = buildMarkdownRows(text, text, '', { old: scope, current: scope });
+  assert.ok(uploaded.current?.html.includes(`data-gmr-media-src="${upload}"`));
+  assert.ok(uploaded.current?.html.includes(`data-gmr-media-fallback-src="${legacy}"`));
+  assert.ok(blob.current?.html.includes(`data-gmr-media-src="${raw}"`));
+});
+
+test('marks only safe external media for an explicit opt-in and emits no active asset source', () => {
+  const source = [
+    '![&lt;safe&gt;](https://external.test/image.png?one=1&two=2)', '',
+    '![Media](//external.test/example.mp4)', '', '[Audio](https://external.test/example.mp3)', '',
+    '![Bad](https://account:secret@external.test/private.png)', '',
+    '![SVG](https://external.test/image.svg)', '', '![HTTP](http://external.test/image.png)', '',
+    '![Data](data:image/png;base64,AAAA)', '', '![Blob](blob:https://gitlab.test/abcd.png)', '',
+    '<video src="https://external.test/ignored.mp4"></video>', '',
+  ].join('\n');
+  const rendered = buildMarkdownRows(source, source, '').map(row => row.current?.html).join('');
+  assert.equal(rendered.match(/data-gmr-media-load="opt-in"/g)?.length, 3);
+  assert.match(rendered, /data-gmr-media-src="https:\/\/external\.test\/image\.png\?one=1&amp;two=2"/);
+  assert.match(rendered, /data-gmr-media-src="https:\/\/external\.test\/example\.mp4"/);
+  assert.doesNotMatch(rendered, /<(?:img|audio|video)[\s>]|\ssrc="|account:secret/);
 });
 
 test('loads a version-pinned fork rename and leaves incomplete files unavailable', async () => {

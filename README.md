@@ -1,18 +1,18 @@
 # Markdown Review for GitLab™
 
-[![Release v0.3.1](https://img.shields.io/badge/release-v0.3.1-2563eb)](https://github.com/passwordhash/gitlab-markdown-review/releases/tag/v0.3.1) ![Chrome 120+](https://img.shields.io/badge/Chrome-120%2B-4285f4)
+[![Release v0.4.2](https://img.shields.io/badge/release-v0.4.2-2563eb)](https://github.com/passwordhash/gitlab-markdown-review/raw/fc6b1cae08df5cad01fd87d72c5dfe0a897379f8/gitlab-markdown-review-0.4.2.zip) ![Chrome 120+](https://img.shields.io/badge/Chrome-120%2B-4285f4)
 
-Review rendered Markdown diffs in GitLab merge requests. Read changes in Inline or Split and start line or range discussions in GitLab’s own editor.
+Review rendered Markdown diffs in GitLab merge requests. Read changes in Inline or Split and start discussions on exact lines or ranges in GitLab’s own editor.
 
-[Download the ZIP](https://github.com/passwordhash/gitlab-markdown-review/raw/9806ebce0a20856c5324ebc70384808ebeb63df1/gitlab-markdown-review-0.3.1.zip) · [Инструкция на русском](docs/ru.md)
+[Download v0.4.2 ZIP](https://github.com/passwordhash/gitlab-markdown-review/raw/fc6b1cae08df5cad01fd87d72c5dfe0a897379f8/gitlab-markdown-review-0.4.2.zip) · [Инструкция на русском](docs/ru.md)
 
 <sub>GITLAB is a trademark of GitLab Inc. in the United States and other countries and regions.</sub>
 
-![Rendered Markdown diff and a comment on lines 12–15 in an example merge request](docs/webstore/screenshots/range-comment-light.png)
+![Example split Markdown table diff with a native comment on lines 7–8](docs/preview.png)
 
 ## Install
 
-1. Download `gitlab-markdown-review-0.3.1.zip` from [Releases](https://github.com/passwordhash/gitlab-markdown-review/releases) and extract it.
+1. Download `gitlab-markdown-review-0.4.2.zip` using the link above and extract it.
 2. In Chrome, open `chrome://extensions`, turn on **Developer mode**, and choose **Load unpacked**. Select the folder containing `manifest.json`.
 3. Open a merge request on GitLab.com or your self-managed HTTPS instance. Click the extension icon, select **Enable on this GitLab**, and approve access to that host.
 
@@ -21,8 +21,19 @@ To update an unpacked installation, extract the new ZIP into the same folder, cl
 ## Review
 
 - On **Changes**, use **View** or **Compare changes → Markdown view**. With focus on the page outside an editor, press **Ctrl+Shift+M** (physical **Control** on macOS).
-- Click **+** beside a changed block and choose the source line if prompted. For a range, drag across line numbers or click a line number and Shift-click another in the same hunk and diff side. Teammates can read and reply in GitLab.
-- Read headings, tables, nested lists, task lists, and highlighted SQL, Go, Python, and shell code. The extension renders Markdown locally and uses your existing GitLab session.
+- Hover a changed row or focus its number to reveal **+**. Code and table rows have individual source numbers. Multiline paragraphs, quotes, and list items get the same controls when they map cleanly to the source. Grouped blocks offer a line chooser when several lines changed.
+- Drag in the left gutter or Shift-click line numbers to select a range within one visible hunk on the same side. Existing discussions stay in GitLab.
+- Use **Raw** for code fence markers, language labels, table separators, ranges crossing a table separator, and collapsed context. Drafts on hidden lines keep their file in Raw until the form closes.
+- Read headings, tables, nested lists, task lists, and local syntax highlighting for SQL, Go, Python, and shell. The extension uses your existing GitLab session.
+
+## Media previews
+
+Use `![caption](path)` for media in the Markdown diff. Standalone links to supported audio and video files also get a control for opening an inline player. Repository-relative files use the exact before or after commit.
+
+- Repository and GitLab attachment images load near the viewport. External HTTPS images and all audio and video load only when you click their **Load** button. Playback starts from the player controls.
+- Images support PNG, APNG, JPEG, GIF, WebP, AVIF, and BMP. Video supports MP4, M4V, WebM, and OGV. Audio supports MP3, M4A, AAC, WAV, OGG, OGA, Opus, and FLAC.
+- Previews require a supported media content type. The limit is 16 MiB per image and 64 MiB per audio or video file. External hosts must also allow cross-origin requests. If a preview is unavailable, its caption or alt text remains and **Open original** is offered when possible.
+- HTML from the repository appears as text and Mermaid appears as code.
 
 ## Develop
 

@@ -8,6 +8,14 @@
   margin-block-end: 0;
 }
 
+/* GitLab draws the addition sign separately from source text and gutter actions. */
+.gmr-markdown-card.diff-file [data-testid="content-area"] .diff-grid.diff-table.text-file
+  > .diff-grid-row .diff-td.line_content.new:is([data-testid="left-content"], [data-testid="right-content"])::before,
+diff-file.gmr-markdown-card details[data-file-body] table.rd-text-view-root
+  > tbody > tr[data-hunk-lines] > .rd-line-content[data-change="added"]::before {
+  content: none !important;
+}
+
 .gmr-preview[hidden],
 .gmr-preview-after:empty,
 .gmr-native-grid.gmr-concealed:not(.gmr-native-reviewing) {
@@ -148,7 +156,7 @@ diff-file:has(.gmr-range-probe) {
   background: var(--gmr-change-color);
 }
 
-.gmr-cell.gmr-list-cell::before {
+.gmr-cell:is(.gmr-list-cell, .gmr-code-cell, .gmr-source-cell)::before {
   display: none;
 }
 
@@ -170,6 +178,7 @@ diff-file:has(.gmr-range-probe) {
   min-height: 1.5rem;
   min-width: 0;
   user-select: none;
+  cursor: crosshair;
   padding-inline-start: 0.25rem;
 }
 
@@ -177,7 +186,9 @@ diff-file:has(.gmr-range-probe) {
   display: none !important;
 }
 
-.gmr-item-gutter {
+.gmr-item-gutter,
+.gmr-code-gutter,
+.gmr-row-gutter {
   position: absolute;
   grid-column: auto;
   grid-row: auto;
@@ -186,7 +197,9 @@ diff-file:has(.gmr-range-probe) {
   inline-size: var(--gmr-gutter-width);
 }
 
-.gmr-item-gutter.gmr-item-changed::before {
+.gmr-item-gutter.gmr-item-changed::before,
+.gmr-code-gutter.gmr-code-changed::before,
+.gmr-row-gutter.gmr-row-changed::before {
   content: "";
   position: absolute;
   inset-block: 0.125rem;
@@ -216,9 +229,30 @@ diff-file:has(.gmr-range-probe) {
   touch-action: none;
 }
 
-.gmr-gutter:is(.gmr-range-selected, .gmr-item-active) {
+.gmr-gutter:is(.gmr-range-selected, .gmr-source-active),
+[data-gmr-code-line]:is(.gmr-code-range-selected, .gmr-code-active),
+span[data-gmr-source-row]:is(.gmr-source-range-selected, .gmr-source-active),
+tr[data-gmr-source-row]:is(.gmr-source-range-selected, .gmr-source-active) > :is(th, td) {
   background: var(--gl-background-color-info-subtle, color-mix(in srgb, Highlight 12%, transparent));
   border-radius: 0.25rem;
+}
+
+.gmr-code-gutter,
+.gmr-row-gutter {
+  align-content: start;
+  min-height: 0;
+}
+
+.gmr-markdown pre[data-gmr-code-listing] [data-gmr-code-line],
+.gmr-markdown span[data-gmr-source-kind="prose"] {
+  display: inline-block;
+  inline-size: 100%;
+  min-block-size: 1lh;
+  vertical-align: top;
+}
+
+.gmr-markdown pre[data-gmr-code-listing] [data-gmr-code-line] {
+  min-block-size: max(1lh, 1.1875rem);
 }
 
 .gmr-range-handle:is(:hover, :focus-visible, [aria-pressed="true"]) {
@@ -274,12 +308,103 @@ diff-file:has(.gmr-range-probe) {
   margin-block-end: 0;
 }
 
+.gmr-media-output {
+  position: relative;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.375rem;
+  max-inline-size: 100%;
+  vertical-align: middle;
+}
+
+.gmr-media-after-link {
+  margin-inline-start: 0.375rem;
+}
+
+.gmr-media-after-link > .gmr-media-caption {
+  display: none;
+}
+
+.gmr-media-frame {
+  display: block;
+  max-inline-size: 100%;
+}
+
+.gmr-media-reserved > .gmr-media-caption,
+.gmr-media-reserved > .gmr-media-controls {
+  position: absolute;
+  inset-inline-start: 0.375rem;
+}
+
+.gmr-media-reserved > .gmr-media-caption {
+  inset-block-start: 0.375rem;
+}
+
+.gmr-media-reserved > .gmr-media-controls {
+  inset-block-end: 0.375rem;
+}
+
+.gmr-media-output :is(img, video) {
+  display: block;
+  max-inline-size: 100%;
+  block-size: auto;
+}
+
+.gmr-media-output audio {
+  max-inline-size: 100%;
+}
+
+.gmr-media-controls {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  max-inline-size: 100%;
+}
+
+.gmr-media-status {
+  color: var(--gmr-muted);
+  font-size: 0.8125rem;
+}
+
+.gmr-media-status:empty,
+.gmr-media-controls:not(:has(> :not([hidden], .gmr-media-status:empty))),
+.gmr-media-controls [hidden],
+.gmr-media-frame[hidden],
+.gmr-media-caption[hidden] {
+  display: none !important;
+}
+
 .gmr-blank {
+  align-self: start;
   padding-block: 0;
 }
 
+.gmr-blank > .gmr-blank-line {
+  block-size: 1lh;
+  overflow: hidden;
+}
+
 .gmr-blank > .gmr-gutter {
-  min-height: 0.875rem;
+  position: absolute;
+  grid-column: auto;
+  grid-row: auto;
+  inset-block: 0;
+  inset-inline-start: 0.375rem;
+  box-sizing: border-box;
+  inline-size: var(--gmr-gutter-width);
+  min-height: 0;
+}
+
+.gmr-row:has(+ .gmr-row > .gmr-blank:first-child) > .gmr-cell:first-child,
+.gmr-row:has(+ .gmr-row > .gmr-blank:nth-child(2)) > .gmr-cell:nth-child(2) {
+  padding-block-end: 0;
+}
+
+.gmr-row:has(> .gmr-blank:first-child) + .gmr-row > .gmr-cell:first-child,
+.gmr-row:has(> .gmr-blank:nth-child(2)) + .gmr-row > .gmr-cell:nth-child(2) {
+  padding-block-start: 0;
 }
 
 .gmr-blank .gmr-range-handle {
@@ -289,13 +414,12 @@ diff-file:has(.gmr-range-probe) {
 }
 
 .gmr-blank .gmr-action {
-  opacity: 0;
   min-height: 0.875rem;
   height: 0.875rem;
 }
 
-.gmr-blank:is(:hover, :focus-within) :is(.gmr-range-handle, .gmr-action),
-.gmr-blank .gmr-range-selected :is(.gmr-range-handle, .gmr-action) {
+.gmr-blank:is(:hover, :focus-within) .gmr-range-handle,
+.gmr-blank .gmr-range-selected .gmr-range-handle {
   opacity: 1;
 }
 
@@ -338,6 +462,26 @@ diff-file:has(.gmr-range-probe) {
 .gmr-block-actions .gmr-action:is(:hover, :focus-visible) {
   background: var(--gl-background-color-subtle, color-mix(in srgb, currentColor 10%, transparent));
   color: var(--gl-text-color-default, CanvasText);
+}
+
+.gmr-block-actions [data-gmr-comment] {
+  opacity: 0;
+  pointer-events: none;
+  touch-action: none;
+}
+
+.gmr-gutter:focus-within [data-gmr-comment],
+.gmr-block-actions [data-gmr-comment][aria-expanded="true"] {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+@media (any-hover: hover) {
+  .gmr-cell:not(.gmr-list-cell, .gmr-code-cell, .gmr-source-cell):hover > .gmr-gutter [data-gmr-comment],
+  .gmr-gutter:is(:hover, .gmr-source-hovered) [data-gmr-comment] {
+    opacity: 1;
+    pointer-events: auto;
+  }
 }
 
 .gmr-choices {

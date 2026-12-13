@@ -23,6 +23,7 @@
 
       <h2>Storage and transmission</h2>
       <p>Chrome stores your enabled GitLab addresses and Markdown or Raw view settings in local extension storage. The extension does not upload those settings or your repository content to the publisher. It does not record browsing history, run analytics or use user data for advertising.</p>
+      <p>Media on the connected GitLab instance can be requested with your existing GitLab session. A preview from an external HTTPS host is requested only after you select its load button. The preview request omits cookies and the page referrer. The external host receives the media request and normal connection information, including the browser's origin header when used for cross-origin access. Media requests do not follow redirects. Previews are held in memory and released when you collapse a file, switch to Raw or leave the review. Automatically loaded GitLab images are also released when they scroll out of range.</p>
       <p>If you submit a comment, GitLab's own comment form sends it to your GitLab instance. Your GitLab instance controls the retention and visibility of comments and repository content.</p>
 
       <h2>Your controls</h2>

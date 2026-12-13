@@ -4,7 +4,7 @@ import go from 'highlight.js/lib/languages/go';
 import python from 'highlight.js/lib/languages/python';
 import sql from 'highlight.js/lib/languages/sql';
 import MarkdownIt from 'markdown-it';
-import type Token from 'markdown-it/lib/token.mjs';
+import Token from 'markdown-it/lib/token.mjs';
 
 export interface LineAnchor {
   side: 'old' | 'new';
@@ -21,6 +21,27 @@ export interface MarkdownListItem {
   anchors: LineAnchor[];
 }
 
+export interface MarkdownCodeLine {
+  id: string;
+  line: number;
+  html: string;
+  anchor?: LineAnchor;
+}
+
+export interface MarkdownCodeListing {
+  id: string;
+  startLine: number;
+  endLine: number;
+  lines: MarkdownCodeLine[];
+}
+
+export interface MarkdownSourceRow {
+  id: string;
+  line: number;
+  kind: 'table' | 'prose';
+  anchor?: LineAnchor;
+}
+
 export interface MarkdownBlock {
   html: string;
   startLine: number;
@@ -28,6 +49,9 @@ export interface MarkdownBlock {
   anchors: LineAnchor[];
   blank?: boolean;
   listItems?: MarkdownListItem[];
+  codeListings?: MarkdownCodeListing[];
+  sourceRows?: MarkdownSourceRow[];
+  sourceRowBarriers?: number[];
 }
 
 export interface MarkdownRow {
@@ -262,18 +286,18 @@ async function readHead(
   review: MarkdownReview,
   path: string,
   signal?: AbortSignal,
-): Promise<{ source: string; projectUrl?: string }> {
+): Promise<{ source: string; projectUrl?: string; projectId: number }> {
   if (review.sourceProjectId && review.sourceProjectId !== review.targetProjectId) {
     try {
       const source = await readBlob(review.apiRoot, review.sourceProjectId, path, review.headSha, signal);
-      return { source, projectUrl: review.sourceProjectUrl };
+      return { source, projectUrl: review.sourceProjectUrl, projectId: review.sourceProjectId };
     } catch (error) {
       if (!(error instanceof GitLabReadError) || ![403, 404].includes(error.status)) throw error;
     }
   }
   // The target may still retain the exact head commit after a fork becomes unavailable.
   const source = await readBlob(review.apiRoot, review.targetProjectId, path, review.headSha, signal);
-  return { source, projectUrl: review.targetProjectUrl };
+  return { source, projectUrl: review.targetProjectUrl, projectId: review.targetProjectId };
 }
 
 export async function loadMarkdownFile(
@@ -284,22 +308,153 @@ export async function loadMarkdownFile(
   if (file.patch === null) throw new Error('GitLab did not include a complete patch for this file.');
   const [oldSource, head] = await Promise.all([
     file.added ? '' : readBlob(review.apiRoot, review.targetProjectId, file.oldPath, review.baseSha, signal),
-    file.deleted ? { source: '', projectUrl: undefined } : readHead(review, file.newPath, signal),
+    file.deleted ? { source: '', projectUrl: undefined, projectId: undefined } : readHead(review, file.newPath, signal),
   ]);
+  const instanceUrl = review.apiRoot.slice(0, -'/api/v4'.length);
   return buildMarkdownRows(oldSource, head.source, file.patch, {
-    old: { projectUrl: review.targetProjectUrl, path: file.oldPath, sha: review.baseSha },
-    current: { projectUrl: head.projectUrl, path: file.newPath, sha: review.headSha },
+    old: { instanceUrl, projectUrl: review.targetProjectUrl, projectId: review.targetProjectId,
+      path: file.oldPath, sha: review.baseSha },
+    current: { instanceUrl, projectUrl: head.projectUrl, projectId: head.projectId,
+      path: file.newPath, sha: review.headSha },
   });
 }
 
-interface LinkContext {
+export interface GitLabAssetScope {
+  instanceUrl: string;
   projectUrl?: string;
-  path: string;
+  projectId?: number;
   sha: string;
+}
+
+interface LinkContext extends GitLabAssetScope {
+  path: string;
+}
+
+interface RenderEnvironment {
+  links?: LinkContext;
+  media?: 'compare' | 'display';
 }
 
 interface RenderedBlock extends MarkdownBlock {
   comparisonHtml: string;
+}
+
+type MediaKind = 'image' | 'video' | 'audio';
+interface MediaSource {
+  url: URL;
+  fallback?: URL;
+  load: 'same-origin' | 'opt-in';
+  kind: MediaKind;
+}
+
+const imageExtensions = new Set(['png', 'apng', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'bmp']);
+const videoExtensions = new Set(['mp4', 'm4v', 'webm', 'ogv']);
+const audioExtensions = new Set(['mp3', 'm4a', 'aac', 'wav', 'ogg', 'oga', 'opus', 'flac']);
+const uploadSuffix = /^[a-f0-9]{32}\/[^/]+$/;
+const dangerousPathEscapes = /%(?:00|2e|2f|5c)/i;
+const unsafeMediaCharacters = /[\\\u0000-\u001f\u007f]/;
+
+function safeGitLabPath(path: string): boolean {
+  try {
+    return path.slice(1).split('/').every(segment => {
+      const decoded = decodeURIComponent(segment);
+      return decoded && decoded !== '.' && decoded !== '..' && !decoded.includes('/')
+        && !unsafeMediaCharacters.test(decoded) && !/%[0-9a-f]{2}/i.test(decoded);
+    });
+  } catch {
+    return false;
+  }
+}
+
+function projectPath(scope: GitLabAssetScope, instance: URL): string | undefined {
+  if (!scope.projectUrl || !URL.canParse(scope.projectUrl)) return undefined;
+  const project = new URL(scope.projectUrl);
+  if (project.origin === instance.origin && project.pathname.startsWith(`${instance.pathname.replace(/\/$/, '')}/`)) {
+    return project.pathname.replace(/\/$/, '');
+  }
+  return undefined;
+}
+
+export function isGitLabAssetUrl(url: URL, scope: GitLabAssetScope): boolean {
+  if (!URL.canParse(scope.instanceUrl)) return false;
+  const instance = new URL(scope.instanceUrl);
+  if (url.protocol !== 'https:' || url.origin !== instance.origin || url.username || url.password
+    || url.search || url.hash || !safeGitLabPath(url.pathname)) return false;
+
+  const root = instance.pathname.replace(/\/$/, '');
+  const project = projectPath(scope, instance);
+  if (project && exactSha(scope.sha) && url.pathname.startsWith(`${project}/-/raw/${scope.sha}/`)) return true;
+
+  const uploadPrefixes: string[] = [];
+  const projectId = scope.projectId;
+  if (projectId && Number.isSafeInteger(projectId) && projectId > 0) {
+    uploadPrefixes.push(`${root}/-/project/${projectId}/uploads/`);
+  }
+  if (project) uploadPrefixes.push(`${project}/uploads/`);
+  return uploadPrefixes.some(prefix => url.pathname.startsWith(prefix)
+    && uploadSuffix.test(url.pathname.slice(prefix.length)));
+}
+
+function mediaKind(url: URL): MediaKind | undefined {
+  const filename = decodeURIComponent(url.pathname.slice(url.pathname.lastIndexOf('/') + 1));
+  const extension = /\.([a-z0-9]+)$/i.exec(filename)?.[1].toLowerCase();
+  if (!extension) return undefined;
+  if (imageExtensions.has(extension)) return 'image';
+  if (videoExtensions.has(extension)) return 'video';
+  if (audioExtensions.has(extension)) return 'audio';
+  return undefined;
+}
+
+function resolveGitLabMedia(url: URL, scope: GitLabAssetScope): URL | undefined {
+  const project = projectPath(scope, new URL(scope.instanceUrl));
+  const blobPrefix = project ? `${project}/-/blob/${scope.sha}/` : undefined;
+  if (blobPrefix && url.pathname.startsWith(blobPrefix)) {
+    url.pathname = `${project}/-/raw/${scope.sha}/${url.pathname.slice(blobPrefix.length)}`;
+  }
+  return isGitLabAssetUrl(url, scope) ? url : undefined;
+}
+
+function mediaSource(href: string, context?: LinkContext): MediaSource | undefined {
+  try {
+    if (!href || unsafeMediaCharacters.test(href) || href.startsWith('///')) return undefined;
+    const instance = context ? new URL(context.instanceUrl) : undefined;
+    let url: URL | undefined;
+    let fallback: URL | undefined;
+    let load: MediaSource['load'] = 'same-origin';
+    if (/^(?:[a-z][a-z\d+.-]*:|\/\/)/i.test(href)) {
+      const absolute = new URL(href, 'https://repo.invalid');
+      if (absolute.protocol !== 'https:' || absolute.username || absolute.password) return undefined;
+      if (context && absolute.origin === instance?.origin) {
+        if (dangerousPathEscapes.test(href.split(/[?#]/, 1)[0])) return undefined;
+        url = resolveGitLabMedia(absolute, context);
+      } else {
+        url = absolute;
+        load = 'opt-in';
+      }
+    } else if (context && instance) {
+      if (dangerousPathEscapes.test(href.split(/[?#]/, 1)[0])) return undefined;
+      const project = projectPath(context, instance);
+      const bareUpload = /^\/uploads\/([a-f0-9]{32}\/[^/?#]+)$/.exec(href);
+      if (bareUpload && context.projectId) {
+        const root = context.instanceUrl.replace(/\/$/, '');
+        url = resolveGitLabMedia(new URL(`${root}/-/project/${context.projectId}/uploads/${bareUpload[1]}`), context);
+        if (project) fallback = resolveGitLabMedia(new URL(`${project}/uploads/${bareUpload[1]}`, instance), context);
+      } else if (href.startsWith('/') && (/\/-\/(?:raw|blob|project)\//.test(href)
+        || /\/uploads\/[a-f0-9]{32}\/[^/?#]+$/.test(href))) {
+        url = resolveGitLabMedia(new URL(href, instance), context);
+      } else if (project) {
+        const file = context.path.split('/').map(segment => encodeURIComponent(segment)).join('/');
+        const resolved = new URL(href, `https://repo.invalid/${file}`);
+        if (resolved.origin !== 'https://repo.invalid') return undefined;
+        url = resolveGitLabMedia(new URL(`${project}/-/raw/${context.sha}${resolved.pathname}`, instance), context);
+      }
+    }
+    if (!url) return undefined;
+    const kind = mediaKind(url);
+    return kind ? { url, fallback, load, kind } : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 hljs.registerLanguage('bash', bash);
@@ -317,18 +472,37 @@ const codeLanguages = new Map([
 const markdown: MarkdownIt = new MarkdownIt({
   html: false,
   linkify: true,
-  highlight(code, label) {
-    const language = codeLanguages.get(label.toLowerCase());
-    if (!language || code.length > 64 * 1024) return '';
-    try {
-      const result = hljs.highlight(code, { language, ignoreIllegals: true });
-      if (result.errorRaised) return '';
-      return `<pre><code class="hljs language-${markdown.utils.escapeHtml(label)}">${result.value}</code></pre>`;
-    } catch {
-      return '';
-    }
-  },
 });
+
+function highlightCode(code: string, label: string): string | undefined {
+  const language = codeLanguages.get(label.toLowerCase());
+  if (!language || code.length > 64 * 1024) return undefined;
+  try {
+    const result = hljs.highlight(code, { language, ignoreIllegals: true });
+    return result.errorRaised ? undefined : result.value;
+  } catch {
+    return undefined;
+  }
+}
+
+function balancedCodeLines(html: string): string[] {
+  const activeSpans: string[] = [];
+  return html.split('\n').map(line => {
+    const opening = activeSpans.join('');
+    for (const [tag] of line.matchAll(/<span class="[^"]+">|<\/span>/g)) {
+      if (tag === '</span>') activeSpans.pop();
+      else activeSpans.push(tag);
+    }
+    return opening + line + '</span>'.repeat(activeSpans.length);
+  });
+}
+
+const renderFence = markdown.renderer.rules.fence!;
+const renderIndentedCode = markdown.renderer.rules.code_block!;
+markdown.renderer.rules.fence = (tokens, index, options, env, renderer) => tokens[index].meta?.listingHtml
+  ?? renderFence(tokens, index, options, env, renderer);
+markdown.renderer.rules.code_block = (tokens, index, options, env, renderer) => tokens[index].meta?.listingHtml
+  ?? renderIndentedCode(tokens, index, options, env, renderer);
 
 markdown.core.ruler.before('inline', 'gmr_task_list_markers', ({ tokens }) => {
   for (let index = 0; index + 2 < tokens.length; index++) {
@@ -358,10 +532,38 @@ markdown.renderer.rules.gmr_task_checkbox = (tokens, index) => {
   return `<input type="checkbox" class="task-list-item-checkbox" aria-label="Task" disabled${checked}> `;
 };
 
-markdown.renderer.rules.image = (tokens, index) => {
-  const alt = tokens[index].content;
-  return `<span class="gmr-image-alt">${markdown.utils.escapeHtml(alt || 'Image')}</span>`;
+function mediaAttributes(source: MediaSource, alt: string): [string, string][] {
+  const attributes: [string, string][] = [
+    ['data-gmr-media', source.kind], ['data-gmr-media-src', source.url.href],
+    ['data-gmr-media-load', source.load], ['data-gmr-media-alt', alt],
+  ];
+  if (source.fallback) attributes.push(['data-gmr-media-fallback-src', source.fallback.href]);
+  return attributes;
+}
+
+markdown.renderer.rules.image = (tokens, index, _options, env: RenderEnvironment) => {
+  const token = tokens[index];
+  const href = token.attrGet('src') ?? '';
+  const source = env.media === 'display' ? mediaSource(href, env.links) : undefined;
+  const alt = token.content || (source?.kind === 'video' ? 'Video' : source?.kind === 'audio' ? 'Audio' : 'Image');
+  const attributes = source ? mediaAttributes(source, alt) : [];
+  if (env.media === 'compare') attributes.push(['data-gmr-media-authored', href]);
+  const markers = attributes.map(([name, value]) => ` ${name}="${markdown.utils.escapeHtml(value)}"`).join('');
+  return `<span class="gmr-image-alt"${markers}>${markdown.utils.escapeHtml(alt)}</span>`;
 };
+
+function markStandaloneMediaLinks(tokens: Token[]): void {
+  for (let index = 1; index < tokens.length; index++) {
+    const inline = tokens[index];
+    if (inline.type !== 'inline' || tokens[index - 1].type !== 'paragraph_open') continue;
+    const children = inline.children?.filter(token => token.type !== 'text' || token.content.trim());
+    const opening = children?.[0];
+    if (opening?.type === 'link_open' && children?.at(-1)?.type === 'link_close'
+      && !children.slice(1, -1).some(token => ['link_open', 'link_close', 'image'].includes(token.type))) {
+      opening.meta = { standaloneMedia: true, label: children.slice(1, -1).map(token => token.content).join('') };
+    }
+  }
+}
 
 const blankLine = /^[ \t]*$/;
 
@@ -411,10 +613,20 @@ function annotateListItems(tokens: Token[], lines: string[], anchors: Map<number
   }
   return items;
 }
-markdown.renderer.rules.link_open = (tokens, index, options, env: { links?: LinkContext }, renderer) => {
+markdown.renderer.rules.link_open = (tokens, index, options, env: RenderEnvironment, renderer) => {
   const token = tokens[index];
   const href = token.attrGet('href');
   const context = env.links;
+  if (href && env.media === 'display' && token.meta?.standaloneMedia) {
+    const source = mediaSource(href, context);
+    if (source && source.kind !== 'image') {
+      for (const [name, value] of mediaAttributes(source, token.meta.label)) token.attrSet(name, value);
+      if (href.startsWith('/uploads/')) token.attrSet('href', source.url.href);
+    }
+  }
+  if (href && /^(?:data|blob):/i.test(href)) {
+    token.attrs = token.attrs?.filter(([name]) => name !== 'href') ?? null;
+  }
   if (href && context && !/^(?:[a-z][a-z\d+.-]*:|\/)/i.test(href)) {
     const encodedPath = context.path.split('/').map(segment => encodeURIComponent(segment)).join('/');
     const documentUrl = new URL(`https://repo.invalid/${encodedPath}`);
@@ -441,6 +653,122 @@ const noNewlineMarker = '\\ No newline at end of file';
 function sourceLines(source: string): string[] {
   if (!source) return [];
   return (source.endsWith('\n') ? source.slice(0, -1) : source).split('\n');
+}
+
+function annotateCodeListings(
+  tokens: Token[],
+  source: string,
+  lines: string[],
+  anchors: Map<number, LineAnchor>,
+): MarkdownCodeListing[] {
+  const listings: MarkdownCodeListing[] = [];
+  for (const token of tokens) {
+    const fenced = token.type === 'fence';
+    if ((!fenced && token.type !== 'code_block') || !token.map) continue;
+
+    const [start, endLine] = token.map;
+    const startLine = start + 1;
+    const firstBodyLine = startLine + Number(fenced);
+    const availableLines = endLine - firstBodyLine + 1;
+    const code = token.content;
+    let bodyCount = sourceLines(code).length;
+    // At EOF a container prefix can be stripped from a real final blank body line without leaving a newline.
+    if (fenced && availableLines === bodyCount + 1 && endLine === lines.length && !source.endsWith('\n')
+      && !lines[endLine - 1].trimEnd().endsWith(token.markup)) bodyCount++;
+    if (bodyCount > availableLines || availableLines - bodyCount > Number(fenced)) continue;
+
+    const label = fenced ? markdown.utils.unescapeAll(token.info).trim().split(/\s+/, 1)[0] : '';
+    const highlighted = highlightCode(code, label);
+    const formattedLines = balancedCodeLines(highlighted ?? markdown.utils.escapeHtml(code));
+    const id = String(listings.length + 1);
+    const body: MarkdownCodeLine[] = [];
+    let renderedBody = '';
+    for (let index = 0; index < bodyCount; index++) {
+      const line = firstBodyLine + index;
+      const lineId = `${id}:${index + 1}`;
+      const html = formattedLines[index];
+      body.push({ id: lineId, line, html, anchor: anchors.get(line) });
+      renderedBody += `<span data-gmr-code-line="${lineId}">${html}</span>`;
+      if (index < formattedLines.length - 1) renderedBody += '\n';
+    }
+    const classes = label ? `${highlighted === undefined ? '' : 'hljs '}language-${markdown.utils.escapeHtml(label)}` : '';
+    const classAttribute = classes ? ` class="${classes}"` : '';
+    token.meta = { listingHtml: `<pre data-gmr-code-listing="${id}"><code${classAttribute}>${renderedBody}</code></pre>\n` };
+    listings.push({ id, startLine, endLine, lines: body });
+  }
+  return listings;
+}
+
+interface ProseLine {
+  tokens: Token[];
+  nextBreak?: Token;
+}
+
+const reopenableProseTags = new Set(['em', 'strong', 's']);
+
+function splitProseLines(inline: Token, lineCount: number): ProseLine[] | undefined {
+  if (!inline.children || inline.content.split('\n').length !== lineCount) return undefined;
+  const active: Token[] = [];
+  const result: ProseLine[] = [];
+  let line: ProseLine = { tokens: [] };
+
+  for (const token of inline.children) {
+    if (token.type === 'softbreak' || token.type === 'hardbreak') {
+      if (active.some(opening => !reopenableProseTags.has(opening.tag))) return undefined;
+      for (let index = active.length - 1; index >= 0; index--) {
+        const opening = active[index];
+        line.tokens.push(new Token(opening.type.replace(/_open$/, '_close'), opening.tag, -1));
+      }
+      line.nextBreak = token;
+      result.push(line);
+      line = { tokens: [...active] };
+      continue;
+    }
+    if (token.nesting === 1) active.push(token);
+    if (token.nesting === -1 && active.pop()?.tag !== token.tag) return undefined;
+    line.tokens.push(token);
+  }
+  result.push(line);
+  return active.length === 0 && result.length === lineCount ? result : undefined;
+}
+
+function annotateSourceRows(tokens: Token[], anchors: Map<number, LineAnchor>) {
+  const rows: MarkdownSourceRow[] = [];
+  const barriers: number[] = [];
+
+  function addRow(kind: MarkdownSourceRow['kind'], line: number, element: Token): void {
+    const id = `${kind}:${rows.length + 1}`;
+    element.attrSet('data-gmr-source-row', id);
+    rows.push({ id, line, kind, anchor: anchors.get(line) });
+  }
+
+  for (let index = 0; index < tokens.length; index++) {
+    const token = tokens[index];
+    if (!token.map) continue;
+    const [start, end] = token.map;
+    if (token.type === 'table_open') {
+      barriers.push(start + 2);
+    } else if (token.type === 'tr_open' && end === start + 1) {
+      addRow('table', start + 1, token);
+    } else if (token.type === 'paragraph_open' && end > start + 1) {
+      const inline = tokens[index + 1];
+      if (inline?.type !== 'inline' || inline.map?.[0] !== start || inline.map[1] !== end) continue;
+      const lines = splitProseLines(inline, end - start);
+      if (!lines) continue;
+
+      const projected: Token[] = [];
+      lines.forEach((line, offset) => {
+        const opening = new Token('gmr_source_row_open', 'span', 1);
+        addRow('prose', start + offset + 1, opening);
+        projected.push(opening);
+        for (const token of line.tokens) projected.push(token);
+        projected.push(new Token('gmr_source_row_close', 'span', -1));
+        if (line.nextBreak) projected.push(line.nextBreak);
+      });
+      inline.children = projected;
+    }
+  }
+  return { rows, barriers };
 }
 
 function readPatch(oldLines: string[], newLines: string[], patch: string): PatchLines {
@@ -561,11 +889,15 @@ function renderBlocks(
     }
     const group = tokens.slice(index, end);
     const listItems = annotateListItems(group, lines, anchors);
-    const comparisonHtml = markdown.renderer.render(group, markdown.options, env);
+    const codeListings = annotateCodeListings(group, source, lines, anchors);
+    const hasLinksOrMedia = group.some(child => child.children?.some(inline => inline.type === 'link_open' || inline.type === 'image'));
+    if (hasLinksOrMedia) markStandaloneMediaLinks(group);
+    const { rows, barriers } = annotateSourceRows(group, anchors);
+    const comparisonHtml = markdown.renderer.render(group, markdown.options, { ...env, media: 'compare' });
     index = end;
     if (!token.map || !comparisonHtml) continue;
-    const html = links && comparisonHtml.includes(' href=')
-      ? markdown.renderer.render(group, markdown.options, { ...env, links }) : comparisonHtml;
+    const html = hasLinksOrMedia
+      ? markdown.renderer.render(group, markdown.options, { ...env, links, media: 'display' }) : comparisonHtml;
 
     const [start, endLine] = token.map;
     const startLine = start + 1;
@@ -575,7 +907,13 @@ function renderBlocks(
       const anchor = anchors.get(line);
       if (anchor) changed.push(anchor);
     }
-    blocks.push({ html, comparisonHtml, startLine, endLine, anchors: changed, listItems: listItems.length ? listItems : undefined });
+    blocks.push({
+      html, comparisonHtml, startLine, endLine, anchors: changed,
+      listItems: listItems.length ? listItems : undefined,
+      codeListings: codeListings.length ? codeListings : undefined,
+      sourceRows: rows.length ? rows : undefined,
+      sourceRowBarriers: barriers.length ? barriers : undefined,
+    });
     nextLine = endLine + 1;
   }
   renderUnmappedChanges(lines.length);

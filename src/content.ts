@@ -1,4 +1,5 @@
 import {
+  isGitLabAssetUrl,
   loadMarkdownFile,
   loadMarkdownReview,
   loadNativeMarkdownReview,
@@ -36,6 +37,8 @@ type NativeLine = {
 type NativeTarget = Pick<NativeLine, 'side' | 'number'>;
 type Action = NativeTarget & { kind: 'comment' | 'thread'; text?: string };
 type GutterSource = { side: Side; block: Pick<MarkdownBlock, 'startLine' | 'endLine' | 'anchors'> };
+type SourceProjection = { element: HTMLElement; kind: 'item' | 'code' | 'table' | 'prose' };
+type RangeBarriers = Record<Side, Map<number, 'fence' | 'table'>>;
 type PreviewBlock = {
   cell: HTMLElement;
   row: HTMLElement;
@@ -44,7 +47,7 @@ type PreviewBlock = {
   rangeHandle: HTMLButtonElement;
   source: GutterSource;
   blocks: GutterSource[];
-  item?: HTMLLIElement;
+  projection?: SourceProjection;
   depth: number;
   hideWithoutActions: boolean;
   signature: string;
@@ -66,7 +69,9 @@ type Preview = {
   before: HTMLElement;
   after: HTMLElement;
   blocks: PreviewBlock[];
-  listResize?: ResizeObserver;
+  rangeBarriers: RangeBarriers;
+  gutterResize?: ResizeObserver;
+  media?: { setVisible: (visible: boolean) => void; dispose: () => void };
   selected?: Selection;
   targetRow?: HTMLElement;
   visibleRows: HTMLElement[];
@@ -84,6 +89,30 @@ type Page = {
 };
 type PendingScroll = { card: HTMLElement; top: number };
 type ViewSetting = { row: HTMLElement; checkbox: HTMLInputElement };
+type MediaKind = 'image' | 'video' | 'audio';
+type MediaMarker = { marker: HTMLElement; side: Side };
+type PreviewBuild = { blocks: PreviewBlock[]; media: MediaMarker[]; rangeBarriers: RangeBarriers };
+type MediaResource = {
+  kind: MediaKind;
+  source: URL;
+  fallback?: URL;
+  authorized: boolean;
+  label: string;
+};
+type MediaSlot = {
+  resource: MediaResource;
+  output: HTMLElement;
+  caption: HTMLElement;
+  frame?: HTMLElement;
+  button?: HTMLButtonElement;
+  status: HTMLElement;
+  original?: HTMLAnchorElement;
+  request?: AbortController;
+  url?: string;
+  active?: HTMLImageElement | HTMLMediaElement;
+  imageCost?: number;
+  failed: boolean;
+};
 
 const settingsKey = 'viewMode:' + location.origin;
 const toggleMessage = 'gitlab-markdown-review:toggle';
@@ -178,6 +207,12 @@ function readFileData(card: HTMLElement): Record<string, unknown> | null {
   } catch {
     return null;
   }
+}
+
+function markdownCard(card: HTMLElement) {
+  const data = card.matches(rapidCards) ? readFileData(card) : null;
+  const path = data?.new_path || data?.old_path || card.dataset.path;
+  return typeof path === 'string' && /\.md$/i.test(path);
 }
 
 function fileFromCard(card: HTMLElement): NativeFile | null {
@@ -343,6 +378,22 @@ function getAnchors(data: MarkdownRow[]) {
   return anchors;
 }
 
+function getRangeBarriers(data: MarkdownRow[]): RangeBarriers {
+  const result: RangeBarriers = { old: new Map(), new: new Map() };
+  for (const pair of data) {
+    for (const [side, block] of [['old', pair.old], ['new', pair.current]] as const) {
+      for (const line of block?.sourceRowBarriers ?? []) result[side].set(line, 'table');
+      for (const listing of block?.codeListings ?? []) {
+        const body = new Set(listing.lines.map(({ line }) => line));
+        for (let line = listing.startLine; line <= listing.endLine; line++) {
+          if (!body.has(line)) result[side].set(line, 'fence');
+        }
+      }
+    }
+  }
+  return result;
+}
+
 function nativeChangesMatch(lines: Map<string, NativeLine | null>, anchors: LineAnchor[]) {
   if (!anchors.every((anchor) => exactChange(lines.get(lineKey(anchor.side, anchor.line)), anchor.text))) {
     return false;
@@ -376,12 +427,12 @@ function gutterForLine(blocks: PreviewBlock[], native: NativeTarget) {
   return owner;
 }
 
-function threadActions(blocks: PreviewBlock[], lines: Map<string, NativeLine | null>) {
+function threadActions(preview: Preview, lines: Map<string, NativeLine | null>) {
   const seen = new Set<HTMLElement>();
   const actions = new Map<PreviewBlock, Action[]>();
   for (const native of lines.values()) {
-    if (!native?.thread || seen.has(native.thread)) continue;
-    const owner = gutterForLine(blocks, native);
+    if (!native?.thread || seen.has(native.thread) || preview.rangeBarriers[native.side].has(native.number)) continue;
+    const owner = gutterForLine(preview.blocks, native);
     if (!owner) continue;
     seen.add(native.thread);
     const pending = actions.get(owner) ?? [];
@@ -469,14 +520,131 @@ function mountGutter(
   };
 }
 
+function trackProjectedHover(contents: HTMLElement, blocks: PreviewBlock[]) {
+  if (!blocks.length) return;
+  const gutters = new Map(blocks.map(({ projection, gutter }) => [projection?.element, gutter]));
+  let hovered: HTMLElement | undefined;
+
+  function show(next?: HTMLElement) {
+    if (hovered === next) return;
+    hovered?.classList.remove('gmr-source-hovered');
+    hovered = next;
+    hovered?.classList.add('gmr-source-hovered');
+  }
+
+  contents.addEventListener('pointerover', (event) => {
+    if (event.pointerType === 'touch' || !(event.target instanceof Element)) return;
+    const row = event.target.closest<HTMLElement>('[data-gmr-code-line], [data-gmr-source-row]');
+    const source = row ?? (event.target.closest('pre[data-gmr-code-listing], table')
+      ? undefined
+      : event.target.closest<HTMLLIElement>('li[data-gmr-list-item]'));
+    show(gutters.get(source ?? undefined));
+  });
+  contents.addEventListener('pointerleave', () => show());
+}
+
+function lineSource(side: Side, { line, anchor }: { line: number; anchor?: LineAnchor }): GutterSource {
+  return { side, block: { startLine: line, endLine: line, anchors: anchor ? [anchor] : [] } };
+}
+
+function projectionDepth(source: HTMLElement, itemDepths: Map<string, number>) {
+  const itemId = source.closest<HTMLLIElement>('li[data-gmr-list-item]')?.dataset.gmrListItem;
+  return (itemDepths.get(itemId ?? '') ?? -1) + 1;
+}
+
+function mountSourceRows(
+  row: HTMLElement,
+  cell: HTMLElement,
+  contents: HTMLElement,
+  block: MarkdownBlock,
+  side: Side,
+  itemDepths: Map<string, number>,
+  other?: MarkdownBlock | null,
+) {
+  const gutters: PreviewBlock[] = [];
+  if (!block.sourceRows?.length) return gutters;
+  const elements = new Map([...contents.querySelectorAll<HTMLElement>('[data-gmr-source-row]')]
+    .map((source) => [source.dataset.gmrSourceRow, source]));
+  const alternate = new Map(other?.sourceRows?.map((source) => [source.id, source]));
+
+  for (const source of block.sourceRows) {
+    const node = elements.get(source.id);
+    if (!node) continue;
+    const old = alternate.get(source.id);
+    const gutter = mountGutter(row, cell, lineSource(side, source),
+      old?.kind === source.kind ? lineSource('old', old) : undefined);
+    node.dataset.gmrSourceLine = String(source.line);
+    node.dataset.gmrSourceKind = source.kind;
+    gutter.gutter.dataset.gmrSourceGutter = String(source.line);
+    gutter.gutter.dataset.gmrSourceKind = source.kind;
+    gutter.gutter.classList.add('gmr-row-gutter');
+    if (source.anchor) gutter.gutter.classList.add('gmr-row-changed');
+    gutter.projection = { element: node, kind: source.kind };
+    gutter.depth = projectionDepth(node, itemDepths);
+    gutters.push(gutter);
+  }
+  return gutters;
+}
+
+function mountCodeGutters(
+  row: HTMLElement,
+  cell: HTMLElement,
+  contents: HTMLElement,
+  block: MarkdownBlock,
+  side: Side,
+  itemDepths: Map<string, number>,
+  other?: MarkdownBlock | null,
+) {
+  const gutters: PreviewBlock[] = [];
+  if (!block.codeListings?.length) return gutters;
+  const listings = new Map([...contents.querySelectorAll<HTMLElement>('pre[data-gmr-code-listing]')]
+    .map((listing) => [listing.dataset.gmrCodeListing, listing]));
+  const alternate = new Map(other?.codeListings?.map((listing) => [listing.id, listing]));
+
+  for (const listing of block.codeListings) {
+    const pre = listings.get(listing.id);
+    if (!pre) continue;
+    const lines = new Map([...pre.querySelectorAll<HTMLElement>('[data-gmr-code-line]')]
+      .map((line) => [line.dataset.gmrCodeLine, line]));
+    const alternateListing = alternate.get(listing.id);
+    const paired = alternateListing?.lines.length === listing.lines.length
+      ? new Map(alternateListing.lines.map((line) => [line.id, line]))
+      : undefined;
+    const depth = projectionDepth(pre, itemDepths);
+    for (const line of listing.lines) {
+      const codeLine = lines.get(line.id);
+      if (!codeLine) continue;
+      const oldLine = paired?.get(line.id);
+      const gutter = mountGutter(row, cell, lineSource(side, line), oldLine ? lineSource('old', oldLine) : undefined);
+      gutter.projection = { element: codeLine, kind: 'code' };
+      gutter.depth = depth;
+      codeLine.dataset.gmrCodeSourceLine = String(line.line);
+      gutter.gutter.dataset.gmrCodeGutter = String(line.line);
+      gutter.gutter.classList.add('gmr-code-gutter');
+      if (line.anchor) gutter.gutter.classList.add('gmr-code-changed');
+      gutters.push(gutter);
+    }
+  }
+  return gutters;
+}
+
+function setRangeExtent(gutter: PreviewBlock, rangeAvailable: boolean) {
+  if (rangeAvailable) return;
+  gutter.rangeHandle.hidden = true;
+  gutter.rangeHandle.removeAttribute('data-gmr-range');
+  gutter.hideWithoutActions = true;
+  gutter.gutter.hidden = true;
+}
+
 function mountBlock(
   row: HTMLElement,
-  blocks: PreviewBlock[],
+  build: PreviewBuild,
   markdownBlock: MarkdownBlock | null,
   side: Side,
   changed: boolean,
   other?: MarkdownBlock | null,
 ) {
+  const { blocks, media, rangeBarriers } = build;
   const cell = element('div', 'gmr-cell');
   row.append(cell);
   if (!markdownBlock) {
@@ -488,13 +656,19 @@ function mountBlock(
   const alternate = other ? { side: 'old' as const, block: other } : undefined;
   if (markdownBlock.blank) {
     cell.classList.add('gmr-blank');
+    const spacer = element('div', 'gmr-markdown md gmr-blank-line');
+    spacer.setAttribute('aria-hidden', 'true');
+    cell.append(spacer);
     blocks.push(mountGutter(row, cell, source, alternate));
     return;
   }
 
   const contents = element('div', 'gmr-markdown md');
-  // The diff module returns only markdown-it HTML with unsafe markup and images disabled.
+  // The diff module returns safe Markdown and inert media markers.
   contents.innerHTML = markdownBlock.html;
+  for (const marker of contents.querySelectorAll<HTMLElement>('[data-gmr-media][data-gmr-media-src]')) {
+    media.push({ marker, side });
+  }
   cell.append(contents);
 
   const listItems = markdownBlock.listItems ?? [];
@@ -507,16 +681,45 @@ function mountBlock(
     && listItems.every((item, index) => item.depth === alternateItems[index].depth);
   const assigned = new Set<string>();
   const itemGutters: PreviewBlock[] = [];
+  const itemDepths = new Map(listItems.map((item) => [item.id, item.depth]));
+  const codeGutters = mountCodeGutters(row, cell, contents, markdownBlock, side, itemDepths, other);
+  const rowGutters = mountSourceRows(row, cell, contents, markdownBlock, side, itemDepths, other);
+  const lineGutters = [...codeGutters, ...rowGutters];
+  for (const gutter of lineGutters) {
+    for (const entry of gutter.blocks) {
+      for (const anchor of entry.block.anchors) assigned.add(lineKey(anchor.side, anchor.line));
+    }
+  }
+  const residual = ({ side: entrySide, block }: GutterSource): GutterSource => ({
+    side: entrySide,
+    block: { ...block, anchors: block.anchors.filter((anchor) =>
+      !assigned.has(lineKey(anchor.side, anchor.line)) && !rangeBarriers[anchor.side].has(anchor.line)) },
+  });
+  const projectedStarts = new Set([
+    ...(markdownBlock.codeListings?.map((listing) => listing.startLine) ?? []),
+    ...rowGutters.map((gutter) => gutter.source.block.startLine),
+  ]);
+  const beforeProjection = (start: number, end: number) => {
+    for (let line = start; line <= end; line++) {
+      if (projectedStarts.has(line)) return line - 1;
+    }
+    return end;
+  };
 
   for (const [index, item] of listItems.entries()) {
     const itemElement = listElements.get(item.id);
     if (!itemElement) continue;
+    const ownEnd = beforeProjection(item.startLine, item.ownEndLine);
+    // Its first line already has a projected gutter at the same position.
+    // Any remaining comments are still available in the block gutter.
+    if (ownEnd < item.startLine) continue;
     const itemAlternate = aligned ? { side: 'old' as const, block: alternateItems[index] } : undefined;
-    const gutter = mountGutter(row, cell, { side, block: item }, itemAlternate, item.ownEndLine);
+    const itemSource = residual({ side, block: item });
+    const gutter = mountGutter(row, cell, itemSource, itemAlternate ? residual(itemAlternate) : undefined, ownEnd);
     gutter.gutter.classList.add('gmr-item-gutter');
-    if (item.anchors.length) gutter.gutter.classList.add('gmr-item-changed');
+    if (itemSource.block.anchors.length) gutter.gutter.classList.add('gmr-item-changed');
     gutter.gutter.dataset.gmrItemGutter = item.id;
-    gutter.item = itemElement;
+    gutter.projection = { element: itemElement, kind: 'item' };
     gutter.depth = item.depth;
     itemGutters.push(gutter);
     for (const entry of gutter.blocks) {
@@ -524,45 +727,356 @@ function mountBlock(
     }
   }
 
-  const residual = ({ side: entrySide, block }: GutterSource): GutterSource => ({
-    side: entrySide,
-    block: { ...block, anchors: block.anchors.filter((anchor) => !assigned.has(lineKey(anchor.side, anchor.line))) },
-  });
-  const primary = mountGutter(row, cell, residual(source), alternate ? residual(alternate) : undefined);
-  primary.hideWithoutActions = itemGutters.length > 0;
+  const projected = [...itemGutters, ...lineGutters];
+  trackProjectedHover(contents, projected);
+  const blockEnd = beforeProjection(markdownBlock.startLine, markdownBlock.endLine);
+  const primary = mountGutter(row, cell, residual(source), alternate ? residual(alternate) : undefined,
+    Math.max(markdownBlock.startLine, blockEnd));
+  setRangeExtent(primary, blockEnd >= markdownBlock.startLine);
+  primary.hideWithoutActions ||= projected.length > 0;
   primary.gutter.hidden = primary.hideWithoutActions;
+  if (itemGutters.length) cell.classList.add('gmr-list-cell');
+  if (markdownBlock.codeListings?.length) cell.classList.add('gmr-code-cell');
+  if (rowGutters.length) cell.classList.add('gmr-source-cell');
   if (primary.hideWithoutActions) {
-    cell.classList.add('gmr-list-cell');
     primary.gutter.classList.add('gmr-list-residual');
   } else {
     cell.insertBefore(primary.gutter, contents);
   }
-  blocks.push(...itemGutters, primary);
+  // Keep the focus order aligned with the visible source order, including nested listings.
+  projected.sort((a, b) => a.source.block.startLine - b.source.block.startLine);
+  for (const block of projected) cell.insertBefore(block.gutter, primary.gutter);
+  blocks.push(...projected, primary);
 }
 
-function observeListGutters(blocks: PreviewBlock[]) {
-  const items = blocks.filter((block) => block.item);
+function observeProjectedGutters(blocks: PreviewBlock[]) {
+  const items = blocks.flatMap(({ cell, gutter, projection }) => {
+    return projection ? [{ cell, gutter, source: projection.element, fullHeight: projection.kind !== 'item' }] : [];
+  });
   if (!items.length) return undefined;
   const align = () => {
     const cellTops = new Map<HTMLElement, number>();
-    const positions = items.flatMap(({ cell, gutter, item }) => {
-      if (!item?.getClientRects().length) return [];
+    const positions = items.flatMap(({ cell, gutter, source, fullHeight }) => {
+      if (!source.getClientRects().length) return [];
       let cellTop = cellTops.get(cell);
       if (cellTop === undefined) {
         cellTop = cell.getBoundingClientRect().top + cell.clientTop;
         cellTops.set(cell, cellTop);
       }
-      return [{ gutter, top: item.getBoundingClientRect().top - cellTop }];
+      const { top, height } = source.getBoundingClientRect();
+      return [{ gutter, top: top - cellTop, height: fullHeight ? height : null }];
     });
-    for (const { gutter, top } of positions) gutter.style.top = top + 'px';
+    for (const { gutter, top, height } of positions) {
+      gutter.style.top = top + 'px';
+      if (height !== null) gutter.style.height = height + 'px';
+    }
   };
   const observer = new ResizeObserver(align);
   for (const cell of new Set(items.map((item) => item.cell))) observer.observe(cell);
-  for (const { item } of items) {
-    if (item) observer.observe(item);
-  }
+  for (const { source } of items) observer.observe(source);
   align();
   return observer;
+}
+
+function mediaUrl(value?: string) {
+  if (!value) return undefined;
+  try {
+    const url = new URL(value);
+    if (url.protocol === 'https:' && !url.username && !url.password) return url;
+  } catch {
+    // Keep an invalid media marker as its original text.
+  }
+  return undefined;
+}
+
+function mediaResource({ marker, side }: MediaMarker, review: MarkdownReview): MediaResource | null {
+  const { gmrMedia: kind, gmrMediaSrc, gmrMediaLoad, gmrMediaAlt, gmrMediaFallbackSrc } = marker.dataset;
+  const source = mediaUrl(gmrMediaSrc);
+  if (!source || (kind !== 'image' && kind !== 'audio' && kind !== 'video')) return null;
+
+  const instanceUrl = review.apiRoot.slice(0, -'/api/v4'.length);
+  const sha = side === 'old' ? review.baseSha : review.headSha;
+  const scopes = [{ instanceUrl, projectUrl: review.targetProjectUrl, projectId: review.targetProjectId, sha }];
+  if (side === 'new' && review.sourceProjectId) {
+    scopes.push({ instanceUrl, projectUrl: review.sourceProjectUrl, projectId: review.sourceProjectId, sha });
+  }
+  const authorized = gmrMediaLoad === 'same-origin';
+  const allowed = (url: URL) => url.origin === location.origin && scopes.some((scope) => isGitLabAssetUrl(url, scope));
+  if (authorized ? !allowed(source) : gmrMediaLoad !== 'opt-in' || source.origin === location.origin) return null;
+  const fallback = authorized ? mediaUrl(gmrMediaFallbackSrc) : undefined;
+  return {
+    kind, source, authorized, fallback: fallback && allowed(fallback) ? fallback : undefined,
+    label: gmrMediaAlt || marker.textContent?.trim() || kind,
+  };
+}
+
+const mediaTypes: Record<MediaKind, ReadonlySet<string>> = {
+  image: new Set(['image/apng', 'image/avif', 'image/bmp', 'image/gif', 'image/jpeg', 'image/png', 'image/webp']),
+  video: new Set(['video/mp4', 'video/ogg', 'video/webm', 'video/x-m4v']),
+  audio: new Set([
+    'application/ogg', 'audio/aac', 'audio/flac', 'audio/mp4', 'audio/mpeg', 'audio/ogg', 'audio/opus',
+    'audio/vnd.wave', 'audio/wav', 'audio/wave', 'audio/webm', 'audio/x-flac', 'audio/x-m4a', 'audio/x-wav',
+  ]),
+};
+const mediaLimits = { image: 16 * 1024 * 1024, video: 64 * 1024 * 1024, audio: 64 * 1024 * 1024 };
+const inlineImageBudget = 128 * 1024 * 1024;
+let inlineImageBytes = 0;
+
+function createMediaQueue() {
+  const waiting: { signal: AbortSignal; run: () => Promise<void> }[] = [];
+  let running = 0;
+  function drain() {
+    while (running < 4 && waiting.length) {
+      const task = waiting.shift();
+      if (!task || task.signal.aborted) continue;
+      running++;
+      void task.run().finally(() => {
+        running--;
+        drain();
+      });
+    }
+  }
+  return (signal: AbortSignal, run: () => Promise<void>) => {
+    waiting.push({ signal, run });
+    drain();
+  };
+}
+const queueMedia = createMediaQueue();
+
+async function fetchMedia(resource: MediaResource, signal: AbortSignal) {
+  const init: RequestInit = {
+    mode: resource.authorized ? 'same-origin' : 'cors',
+    credentials: resource.authorized ? 'same-origin' : 'omit',
+    redirect: 'error',
+    referrerPolicy: 'no-referrer',
+    cache: 'no-store',
+    signal,
+  };
+  let response = await fetch(resource.source, init);
+  if (response.status === 404 && resource.fallback) {
+    await response.body?.cancel();
+    response = await fetch(resource.fallback, init);
+  }
+  const type = response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase() ?? '';
+  const limit = mediaLimits[resource.kind];
+  if (!response.ok || !response.body || !mediaTypes[resource.kind].has(type)
+      || Number(response.headers.get('content-length')) > limit) {
+    await response.body?.cancel();
+    throw new Error('Unsupported or unavailable media.');
+  }
+  const reader = response.body.getReader();
+  const chunks: BlobPart[] = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > limit) {
+        await reader.cancel();
+        throw new Error('Media is too large to preview.');
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  if (!size) throw new Error('Empty media response.');
+  return new Blob(chunks, { type });
+}
+
+function mountMediaSlot(marker: HTMLElement, resource: MediaResource): MediaSlot {
+  const output = element('span', 'gmr-media-output');
+  output.dataset.gmrMediaSlot = resource.kind;
+  const caption = element('span', 'gmr-media-caption');
+  caption.textContent = resource.label;
+  output.append(caption);
+  const frame = resource.kind === 'image' && resource.authorized ? element('span', 'gmr-media-frame') : undefined;
+  if (frame) {
+    frame.hidden = true;
+    frame.setAttribute('aria-hidden', 'true');
+    output.prepend(frame);
+  }
+
+  const controls = element('span', 'gmr-media-controls');
+  const buttonLabel = 'Load ' + resource.kind + (resource.authorized ? '' : ' from ' + resource.source.host);
+  const load = resource.kind !== 'image' || !resource.authorized
+    ? button(buttonLabel, 'gmr-media-load gl-button btn btn-default btn-sm')
+    : undefined;
+  if (load) {
+    load.dataset.gmrLoadMedia = '';
+    controls.append(load);
+  }
+  const status = element('span', 'gmr-media-status');
+  status.dataset.gmrMediaStatus = '';
+  status.setAttribute('role', 'status');
+  const authorLink = marker instanceof HTMLAnchorElement ? marker : undefined;
+  const original = authorLink ? undefined : document.createElement('a');
+  controls.append(status);
+  if (original) {
+    original.textContent = 'Open original';
+    original.target = '_blank';
+    original.rel = 'noopener noreferrer';
+    original.referrerPolicy = 'no-referrer';
+    original.href = resource.source.href;
+    original.hidden = true;
+    controls.append(original);
+  }
+
+  const containingLink = marker.parentElement?.closest('a');
+  if (authorLink) {
+    authorLink.referrerPolicy = 'no-referrer';
+    for (const attr of [...authorLink.attributes]) {
+      if (attr.name.startsWith('data-gmr-media')) authorLink.removeAttribute(attr.name);
+    }
+    output.classList.add('gmr-media-after-link');
+    output.append(controls);
+    authorLink.after(output);
+  } else if (containingLink && resource.kind !== 'image') {
+    marker.replaceWith(document.createTextNode(resource.label));
+    output.classList.add('gmr-media-after-link');
+    output.append(controls);
+    containingLink.after(output);
+  } else {
+    marker.replaceWith(output);
+    if (containingLink) containingLink.after(controls);
+    else output.append(controls);
+  }
+  return { resource, output, caption, frame, button: load, status, original, failed: false };
+}
+
+function showMediaFrame(slot: MediaSlot, show: boolean) {
+  if (!slot.frame) return;
+  const hasFrame = show && Boolean(slot.frame.style.aspectRatio);
+  slot.frame.hidden = !hasFrame;
+  slot.output.classList.toggle('gmr-media-reserved', hasFrame);
+}
+
+function releaseMedia(slot: MediaSlot) {
+  slot.request?.abort();
+  slot.request = undefined;
+  const active = slot.active;
+  slot.active = undefined;
+  if (active instanceof HTMLMediaElement) active.pause();
+  active?.removeAttribute('src');
+  if (active instanceof HTMLMediaElement) active.load();
+  active?.remove();
+  if (slot.url) URL.revokeObjectURL(slot.url);
+  slot.url = undefined;
+  if (slot.imageCost) inlineImageBytes -= slot.imageCost;
+  slot.imageCost = undefined;
+  showMediaFrame(slot, true);
+  slot.caption.hidden = false;
+  slot.button?.removeAttribute('aria-disabled');
+  if (slot.button) slot.button.hidden = false;
+}
+
+function createMediaPreview(markers: MediaMarker[], review: MarkdownReview) {
+  const slots = markers.flatMap((entry) => {
+    const resource = mediaResource(entry, review);
+    return resource ? [mountMediaSlot(entry.marker, resource)] : [];
+  });
+  if (!slots.length) return undefined;
+  const byOutput = new Map(slots.map((slot) => [slot.output, slot]));
+  let visible = false;
+  const observer = new IntersectionObserver((entries) => {
+    for (const entry of entries) {
+      const slot = byOutput.get(entry.target as HTMLElement);
+      if (!slot || !visible) continue;
+      if (entry.isIntersecting) load(slot);
+      else if (slot.active || slot.request) {
+        releaseMedia(slot);
+        slot.status.textContent = '';
+      }
+    }
+  }, { rootMargin: '120px 0px' });
+
+  function fail(slot: MediaSlot) {
+    releaseMedia(slot);
+    slot.failed = true;
+    slot.status.textContent = 'Media could not load.';
+    if (slot.original) slot.original.hidden = false;
+    if (slot.button) slot.button.hidden = true;
+  }
+
+  function load(slot: MediaSlot) {
+    if (!visible || slot.request || slot.active || slot.failed) return;
+    const request = new AbortController();
+    slot.request = request;
+    slot.status.textContent = 'Loading ' + slot.resource.kind + '…';
+    slot.button?.setAttribute('aria-disabled', 'true');
+    queueMedia(request.signal, async () => {
+      try {
+        const signal = AbortSignal.any([request.signal, AbortSignal.timeout(45_000)]);
+        const blob = await fetchMedia(slot.resource, signal);
+        if (request.signal.aborted || slot.request !== request) return;
+        slot.url = URL.createObjectURL(blob);
+        if (slot.resource.kind === 'image') {
+          const image = new Image();
+          image.alt = slot.resource.label;
+          image.decoding = 'async';
+          slot.active = image;
+          image.src = slot.url;
+          await image.decode();
+          if (request.signal.aborted || slot.request !== request) return;
+          image.width = image.naturalWidth;
+          image.height = image.naturalHeight;
+          if (slot.frame) {
+            const cost = blob.size + image.naturalWidth * image.naturalHeight * 4;
+            if (inlineImageBytes + cost > inlineImageBudget) throw new Error('Inline image budget exceeded.');
+            inlineImageBytes += cost;
+            slot.imageCost = cost;
+            slot.frame.style.width = image.naturalWidth + 'px';
+            slot.frame.style.aspectRatio = image.naturalWidth + ' / ' + image.naturalHeight;
+          }
+          showMediaFrame(slot, false);
+          slot.caption.hidden = true;
+          slot.output.prepend(image);
+        } else {
+          const player = document.createElement(slot.resource.kind);
+          player.controls = true;
+          player.preload = 'metadata';
+          if (player instanceof HTMLVideoElement) player.playsInline = true;
+          slot.active = player;
+          player.addEventListener('error', () => {
+            if (slot.active === player) fail(slot);
+          });
+          player.src = slot.url;
+          slot.output.append(player);
+        }
+        slot.request = undefined;
+        slot.status.textContent = '';
+        if (slot.button) slot.button.hidden = true;
+      } catch {
+        if (!request.signal.aborted && slot.request === request) fail(slot);
+      }
+    });
+  }
+
+  for (const slot of slots) {
+    slot.button?.addEventListener('click', (event) => {
+      if (event.isTrusted) load(slot);
+    });
+  }
+  function setVisible(next: boolean) {
+    if (visible === next) return;
+    visible = next;
+    if (visible) {
+      for (const slot of slots) {
+        if (!slot.button) observer.observe(slot.output);
+      }
+    } else {
+      observer.disconnect();
+      observer.takeRecords();
+      for (const slot of slots) {
+        releaseMedia(slot);
+        slot.failed = false;
+        slot.status.textContent = '';
+        if (slot.original) slot.original.hidden = true;
+      }
+    }
+  }
+  return { setVisible, dispose: () => setVisible(false) };
 }
 
 function makePreview(
@@ -576,25 +1090,25 @@ function makePreview(
   const after = uiElement('div', 'gmr-preview gmr-preview-after');
   before.dataset.gmrPreview = native.split ? 'split' : 'unified';
   after.dataset.gmrPreviewAfter = '';
-  const blocks: PreviewBlock[] = [];
+  const build: PreviewBuild = { blocks: [], media: [], rangeBarriers: getRangeBarriers(data) };
 
   for (const pair of data) {
     const row = element('div', 'gmr-row');
     const changed = pair.kind === 'change';
     if (native.split) {
       row.classList.add('gmr-split');
-      mountBlock(row, blocks, pair.old, 'old', changed);
-      mountBlock(row, blocks, pair.current, 'new', changed);
+      mountBlock(row, build, pair.old, 'old', changed);
+      mountBlock(row, build, pair.current, 'new', changed);
       before.append(row);
     } else if (changed) {
       for (const [side, block] of [['old', pair.old], ['new', pair.current]] as const) {
         if (!block) continue;
         const changeRow = element('div', 'gmr-row');
-        mountBlock(changeRow, blocks, block, side, true);
+        mountBlock(changeRow, build, block, side, true);
         before.append(changeRow);
       }
     } else {
-      mountBlock(row, blocks, pair.current ?? pair.old, pair.current ? 'new' : 'old', false, pair.current ? pair.old : null);
+      mountBlock(row, build, pair.current ?? pair.old, pair.current ? 'new' : 'old', false, pair.current ? pair.old : null);
       before.append(row);
     }
   }
@@ -602,13 +1116,24 @@ function makePreview(
   native.grid.after(after);
   native.grid.classList.add('gmr-native-grid');
   return {
-    native, review, file, anchors, before, after, blocks, listResize: observeListGutters(blocks), visibleRows: [],
+    native, review, file, anchors, before, after, blocks: build.blocks, rangeBarriers: build.rangeBarriers,
+    media: createMediaPreview(build.media, review), gutterResize: observeProjectedGutters(build.blocks), visibleRows: [],
     rangeBusy: false,
   };
 }
 
+function highlightProjectedRow(block: PreviewBlock, state: 'active' | 'range-selected', enabled: boolean) {
+  const projection = block.projection;
+  if (!projection || projection.kind === 'item') return;
+  const prefix = projection.kind === 'code' ? 'gmr-code-' : 'gmr-source-';
+  projection.element.classList.toggle(prefix + state, enabled);
+}
+
 function undoSelection(preview: Preview) {
-  preview.selected?.block.gutter.classList.remove('gmr-item-active');
+  if (preview.selected) {
+    preview.selected.block.gutter.classList.remove('gmr-source-active');
+    highlightProjectedRow(preview.selected.block, 'active', false);
+  }
   for (const row of preview.visibleRows) row.classList.remove('gmr-native-visible');
   preview.visibleRows = [];
   preview.targetRow?.classList.remove('gmr-native-target');
@@ -625,11 +1150,13 @@ function setPreviewVisible(preview: Preview, visible: boolean) {
   if (preview.native.grid.classList.contains('gmr-concealed') !== visible) {
     preview.native.grid.classList.toggle('gmr-concealed', visible);
   }
+  preview.media?.setVisible(visible);
 }
 
 function disposePreview(preview: Preview) {
   undoSelection(preview);
-  preview.listResize?.disconnect();
+  preview.gutterResize?.disconnect();
+  preview.media?.dispose();
   preview.before.remove();
   preview.after.remove();
   preview.native.grid.classList.remove('gmr-native-grid', 'gmr-concealed');
@@ -689,7 +1216,8 @@ function revealNativeLine(preview: Preview, block: PreviewBlock, line: NativeLin
     deadline: performance.now() + 1_500,
     opened: false,
   };
-  if (block.item) block.gutter.classList.add('gmr-item-active');
+  if (block.projection) block.gutter.classList.add('gmr-source-active');
+  highlightProjectedRow(block, 'active', true);
 }
 
 function openNative(preview: Preview, block: PreviewBlock, action: Action, schedule: () => void) {
@@ -734,6 +1262,16 @@ function activeNote(file: NativeFile, line: NativeLine, action: Action['kind']) 
   const discussion = adjacentDiscussion(file, line.row);
   if (action === 'thread') return line.expanded ? discussion : null;
   return nativeNoteCell(file, line)?.querySelector('textarea, form, [contenteditable="true"]') ? discussion : null;
+}
+
+function hasRawDraftOnHiddenLine(preview: Preview, lines: Map<string, NativeLine | null>) {
+  for (const line of lines.values()) {
+    if (!line || !preview.rangeBarriers[line.side].has(line.number)) continue;
+    const editors = nativeNoteCell(preview.native, line)?.querySelectorAll<HTMLElement>('textarea, [contenteditable="true"]');
+    if (editors && [...editors].some((editor) => editor.getClientRects().length > 0
+      && getComputedStyle(editor).visibility !== 'hidden')) return true;
+  }
+  return false;
 }
 
 function sameNativeHunk(file: NativeFile, start: NativeLine, end: NativeLine) {
@@ -884,6 +1422,7 @@ function paintRange(preview: Preview, anchor?: PreviewBlock, focus?: PreviewBloc
       && data.startLine <= Math.max(first.block.endLine, second.block.endLine)
       && data.endLine >= Math.min(first.block.startLine, second.block.startLine));
     block.gutter.classList.toggle('gmr-range-selected', selected);
+    highlightProjectedRow(block, 'range-selected', selected);
     block.rangeHandle.setAttribute('aria-pressed', String(block === anchor));
   }
 }
@@ -898,6 +1437,13 @@ async function openNativeRange(preview: Preview, anchor: PreviewBlock, focus: Pr
   const unsupported = 'Choose a range on one side within the same loaded GitLab diff section.';
   if (anchor.source.side !== focus.source.side || from >= to) {
     rangeMessage(preview, focus, unsupported);
+    return;
+  }
+  const barrier = [...preview.rangeBarriers[side]].find(([line]) => line >= from && line <= to);
+  if (barrier) {
+    rangeMessage(preview, focus, barrier[1] === 'table'
+      ? 'This range includes a table separator. Switch to Raw to comment on it.'
+      : 'Choose code lines within the listing, or use Raw for the fence.');
     return;
   }
   const file = fileFromCard(preview.native.card);
@@ -954,8 +1500,15 @@ async function openNativeRange(preview: Preview, anchor: PreviewBlock, focus: Pr
 }
 
 function connectRangeControls(preview: Preview, schedule: () => void) {
-  const handles = new Map(preview.blocks.map((block) => [block.rangeHandle, block]));
-  let suppressClickUntil = 0;
+  const gutters = new Map(preview.blocks.map((block) => [block.gutter, block]));
+  const cells = new Map<HTMLElement, PreviewBlock[]>();
+  for (const block of preview.blocks) {
+    const siblings = cells.get(block.cell) ?? [];
+    siblings.push(block);
+    cells.set(block.cell, siblings);
+  }
+  let drag: AbortController | undefined;
+  let suppressPointerClick = false;
 
   function choose(anchor: PreviewBlock, focus: PreviewBlock) {
     preview.rangeAnchor = anchor;
@@ -963,10 +1516,98 @@ function connectRangeControls(preview: Preview, schedule: () => void) {
     void openNativeRange(preview, anchor, focus, schedule);
   }
 
+  function atPointer(pointer: PointerEvent) {
+    const { clientX, clientY } = pointer;
+    const hit = document.elementFromPoint(clientX, clientY);
+    const gutter = hit?.closest<HTMLElement>('.gmr-gutter');
+    const direct = gutter && gutters.get(gutter);
+    if (direct && !direct.rangeHandle.hidden) return direct;
+
+    // The control itself is only one line tall, while a rendered block or
+    // list item can wrap. Keep its left gutter usable below the number.
+    const cell = hit?.closest<HTMLElement>('.gmr-cell');
+    if (!cell) return undefined;
+    let nearest: PreviewBlock | undefined;
+    for (const block of cells.get(cell) ?? []) {
+      if (block.gutter.hidden || block.rangeHandle.hidden || block.hideWithoutActions
+          || (nearest && nearest.depth >= block.depth)) continue;
+      const { left, right } = block.gutter.getBoundingClientRect();
+      const { top, bottom } = (block.projection?.element ?? cell).getBoundingClientRect();
+      if (clientX >= left && clientX < right && clientY >= top && clientY < bottom) nearest = block;
+    }
+    return nearest;
+  }
+
+  function startDrag(event: PointerEvent) {
+    if (event.button !== 0 || !event.isPrimary || drag) return;
+    suppressPointerClick = false;
+    if (event.shiftKey || preview.rangeBusy) return;
+    const target = event.target;
+    if (!(target instanceof Element) || target.closest('[data-gmr-thread], [data-gmr-choices]')) return;
+    const gutter = target.closest<HTMLElement>('.gmr-gutter');
+    const origin = gutter && gutters.get(gutter);
+    if (!origin || origin.rangeHandle.hidden) return;
+
+    const active = new AbortController();
+    drag = active;
+    let moved = false;
+    let painted: PreviewBlock | undefined;
+    const options = { signal: active.signal, capture: true };
+
+    function finish() {
+      active.abort();
+      drag = undefined;
+    }
+
+    function cancel() {
+      finish();
+      if (moved) paintRange(preview, preview.rangeAnchor);
+    }
+
+    window.addEventListener('pointermove', (pointer) => {
+      if (pointer.pointerId !== event.pointerId) return;
+      if (!moved && Math.hypot(pointer.clientX - event.clientX, pointer.clientY - event.clientY) <= 5) return;
+      moved = true;
+      const focus = atPointer(pointer);
+      const next = focus?.source.side === origin.source.side ? focus : origin;
+      if (painted === next) return;
+      painted = next;
+      paintRange(preview, origin, next);
+    }, options);
+    window.addEventListener('pointerup', (pointer) => {
+      if (pointer.pointerId !== event.pointerId) return;
+      finish();
+      if (!moved) return;
+      suppressPointerClick = true;
+      const focus = atPointer(pointer);
+      if (focus && focus !== origin) choose(origin, focus);
+      else paintRange(preview, preview.rangeAnchor);
+    }, options);
+    window.addEventListener('pointercancel', (pointer) => {
+      if (pointer.pointerId === event.pointerId) cancel();
+    }, options);
+    window.addEventListener('blur', (event) => {
+      if (event.target === window) cancel();
+    }, options);
+  }
+
+  for (const container of [preview.before, preview.after]) {
+    container.addEventListener('pointerdown', startDrag);
+    container.addEventListener('click', (event) => {
+      if (!suppressPointerClick || !event.isTrusted || event.detail === 0) return;
+      // Only a click generated by the completed pointer gesture is swallowed.
+      // A fresh pointerdown, a keyboard activation, and GitLab's native
+      // programmatic click all retain their regular behavior.
+      suppressPointerClick = false;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }, true);
+  }
+
   for (const block of preview.blocks) {
     const handle = block.rangeHandle;
     handle.addEventListener('click', (event) => {
-      if (performance.now() < suppressClickUntil) return;
+      if (event instanceof PointerEvent && event.pointerType === 'touch') handle.focus({ preventScroll: true });
       if (event.shiftKey && preview.rangeAnchor) {
         choose(preview.rangeAnchor, block);
       } else {
@@ -985,35 +1626,6 @@ function connectRangeControls(preview: Preview, schedule: () => void) {
         event.preventDefault();
         choose(preview.rangeAnchor, block);
       }
-    });
-    handle.addEventListener('pointerdown', (event) => {
-      if (event.button !== 0 || event.shiftKey || !event.isPrimary || preview.rangeBusy) return;
-      const drag = new AbortController();
-      let moved = false;
-      const atPointer = (pointer: PointerEvent) => {
-        const element = document.elementFromPoint(pointer.clientX, pointer.clientY)?.closest<HTMLButtonElement>('[data-gmr-range]');
-        return element ? handles.get(element) : undefined;
-      };
-      window.addEventListener('pointermove', (pointer) => {
-        if (pointer.pointerId !== event.pointerId) return;
-        moved ||= Math.hypot(pointer.clientX - event.clientX, pointer.clientY - event.clientY) > 5;
-        if (!moved) return;
-        const focus = atPointer(pointer);
-        paintRange(preview, block, focus?.source.side === block.source.side ? focus : undefined);
-      }, { signal: drag.signal });
-      window.addEventListener('pointerup', (pointer) => {
-        if (pointer.pointerId !== event.pointerId) return;
-        drag.abort();
-        if (!moved) return;
-        suppressClickUntil = performance.now() + 100;
-        const focus = atPointer(pointer);
-        if (focus && focus !== block) choose(block, focus);
-        else paintRange(preview, preview.rangeAnchor);
-      }, { signal: drag.signal });
-      window.addEventListener('pointercancel', () => {
-        drag.abort();
-        paintRange(preview, preview.rangeAnchor);
-      }, { signal: drag.signal, once: true });
     });
   }
 }
@@ -1040,8 +1652,9 @@ function syncSelection(preview: Preview, lines: Map<string, NativeLine | null>) 
     selected.opened = true;
     markNativeTarget(preview, line.row);
     markNativeRows(preview, [note]);
-    if (first && (selected.action === 'thread' || selected.range || selected.block.item)) {
-      const editor = selected.range || (selected.block.item && selected.action === 'comment')
+    const projected = selected.block.projection;
+    if (first && (selected.action === 'thread' || selected.range || projected)) {
+      const editor = selected.range || (projected && selected.action === 'comment')
         ? nativeNoteCell(preview.native, line)?.querySelector<HTMLElement>('textarea, [contenteditable="true"]')
         : null;
       const focus = editor ?? note;
@@ -1060,7 +1673,7 @@ function syncSelection(preview: Preview, lines: Map<string, NativeLine | null>) 
 
 function syncBlocks(preview: Preview, lines: Map<string, NativeLine | null>, schedule: () => void) {
   syncSelection(preview, lines);
-  const threads = threadActions(preview.blocks, lines);
+  const threads = threadActions(preview, lines);
 
   for (const block of preview.blocks) {
     const comments = commentActions(block, lines);
@@ -1222,12 +1835,26 @@ function start() {
   let scheduled = false;
   let scroll: PendingScroll | null = null;
   let app: HTMLElement | null = null;
+  let markedCards = new Set<HTMLElement>();
   let refreshRequired = false;
 
   function clearPage() {
     page?.abort.abort();
     for (const preview of page?.files.values() ?? []) disposePreview(preview);
     page = undefined;
+    for (const card of markedCards) card.classList.remove('gmr-markdown-card');
+    markedCards.clear();
+  }
+
+  function markMarkdownCards(app: HTMLElement) {
+    const next = new Set([...app.querySelectorAll<HTMLElement>(fileCards)].filter(markdownCard));
+    for (const card of markedCards) {
+      if (!next.has(card)) card.classList.remove('gmr-markdown-card');
+    }
+    for (const card of next) {
+      if (!card.classList.contains('gmr-markdown-card')) card.classList.add('gmr-markdown-card');
+    }
+    markedCards = next;
   }
 
   function schedule() {
@@ -1345,9 +1972,10 @@ function start() {
       const preview = makePreview(live, review, file, data, anchors);
       current.files.set(native.card, preview);
       connectRangeControls(preview, schedule);
-      revealNativeDraft(preview, lines);
+      const visible = !hasRawDraftOnHiddenLine(preview, lines);
+      if (visible) revealNativeDraft(preview, lines);
       syncBlocks(preview, lines, schedule);
-      setPreviewVisible(preview, true);
+      setPreviewVisible(preview, visible);
       restoreScroll(mountedScroll);
     } catch {
       // Leave GitLab's original diff visible for unavailable or unsupported files.
@@ -1382,6 +2010,7 @@ function start() {
       clearPage();
       page = { key, abort: new AbortController(), data: new Map(), files: new Map(), nativeReviews: new Map() };
     }
+    markMarkdownCards(app);
     const current = page;
     const link = linkedCard(url);
     for (const [card, preview] of current.files) {
@@ -1403,7 +2032,8 @@ function start() {
       }
       const lines = nativeLines(native);
       const verified = nativeChangesMatch(lines, preview.anchors);
-      const visible = view === 'markdown' && card !== link && verified && !native.card.hasAttribute('data-line-range-editing');
+      const visible = view === 'markdown' && card !== link && verified && !native.card.hasAttribute('data-line-range-editing')
+        && !(preview.before.hidden && hasRawDraftOnHiddenLine(preview, lines));
       if (verified) {
         syncBlocks(preview, lines, schedule);
         if (visible && preview.before.hidden) {
@@ -1414,11 +2044,10 @@ function start() {
       setPreviewVisible(preview, visible);
     }
     if (view === 'markdown') {
-      for (const card of app.querySelectorAll<HTMLElement>(fileCards)) {
+      for (const card of markedCards) {
         if (card === link || current.files.has(card)) continue;
         const native = fileFromCard(card);
-        if (!native || ![native.oldPath, native.newPath].some((path) => /\.md$/i.test(path ?? ''))) continue;
-        void renderFile(current, native, url);
+        if (native) void renderFile(current, native, url);
       }
     }
 

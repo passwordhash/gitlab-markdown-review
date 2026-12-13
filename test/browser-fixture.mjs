@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
 
 // Native wrappers and data attributes mirror GitLab CE's classic Vue diff
 // components and the Rapid Diffs server-rendered table and gutter controls.
@@ -10,6 +11,7 @@ export const mrPath = '/group/project/-/merge_requests/12/diffs';
 const apiPath = '/api/v4/projects/group%2Fproject/merge_requests/12';
 const refs = { base_sha: 'a'.repeat(40), start_sha: 'b'.repeat(40), head_sha: 'c'.repeat(40) };
 const mergeRefs = { base_sha: 'd'.repeat(40), start_sha: 'e'.repeat(40), head_sha: 'f'.repeat(40) };
+const uploadToken = '0123456789abcdef'.repeat(2);
 const version = {
   id: 1,
   base_commit_sha: refs.base_sha,
@@ -144,6 +146,122 @@ const codeAndLists = {
     53: '  ',
   },
 };
+const listingGuide = {
+  path: 'docs/listing-guide.md',
+  old: [
+    '# Listing review', '', '## Schema check', '',
+    '```sql',
+    'SELECT region, count(*)',
+    'FROM deployment_jobs',
+    '  ',
+    "WHERE status = 'queued'",
+    'GROUP BY region, zone, service, deployment_owner, change_window_identifier, current_release_channel;',
+    '```', '',
+    '- Confirm the release gate.', '',
+    '  ```go',
+    '  package rollout',
+    '  ',
+    '  func ready() bool {',
+    '      return false',
+    '  }',
+    '  ```', '',
+    '> ```sql',
+    '> SELECT /* baseline',
+    '>   status marker */ state',
+    '> FROM rollouts;',
+    '> ```', '',
+    'Run the checks before you continue.', '',
+    '- ```sql',
+    '  SELECT current_date;',
+    '  ```',
+  ],
+  changes: {
+    6: 'SELECT region, sum(failed)',
+    8: '',
+    9: "WHERE status = 'ready'",
+    15: '  ```golang',
+    19: '      return true',
+    24: '> SELECT /* candidate',
+    25: '>   verification status */ state',
+    32: '  SELECT current_timestamp;',
+  },
+};
+const sourceRowsGuide = {
+  path: 'docs/source-rows-guide.md',
+  old: [
+    '# Data review', '', '## Release checks', '',
+    '| Check | Status |',
+    '| --- | --- |',
+    '| Health | Waiting |',
+    '| Canary | Unverified |',
+    '| Deployment | The owner will review the production dashboard and confirm the downstream consumers are ready. |', '',
+    '## Narrative', '',
+    'The service is **waiting for',
+    'review from the team.**  ',
+    'Keep the fallback window open.', '',
+    '## Reviewer note', '',
+    '> The baseline dashboard is ready.',
+    '> Record the previous approval.', '',
+    '## Rollout reminders', '',
+    '- Confirm the release owner.',
+    '  Add the original deployment link.  ',
+    '  Keep the first verification date.',
+    '- Continue the review.', '',
+    'Use the `release',
+    'state` command label.', '',
+    'Paragraph before whitespace.',
+    ' ',
+    'Paragraph after whitespace.',
+  ],
+  changes: {
+    5: '| Check | Result |',
+    6: '| :--- | ---: |',
+    7: '| Health | Passed |',
+    8: '| Canary | Checked |',
+    9: '| Deployment | The owner confirmed the production dashboard and checked that every downstream consumer is ready. |',
+    13: 'The service is **ready for',
+    14: 'a final verification.**  ',
+    15: 'Keep the updated fallback window open.',
+    19: '> The candidate dashboard is ready.',
+    20: '> Record the latest approval.',
+    24: '- Confirm the canary reviewer.',
+    25: '  Add the candidate deployment link.  ',
+    26: '  Keep the updated verification date.',
+    29: 'Use the `deploy',
+    30: 'stage` command label.',
+    33: '',
+  },
+  discussion: 9,
+};
+const mediaGuide = {
+  path: 'docs/media-guide.md',
+  old: [
+    '# Rollout assets', '',
+    '- ![Baseline chart](assets/chart.png)',
+    '- Verify the baseline reading.', '',
+    '## Walkthrough', '',
+    '[Baseline video](assets/walkthrough.webm)', '',
+    '[Baseline audio](assets/alert.wav)', '',
+    '[Remote walkthrough](https://media.example.test/walkthrough.webm)', '',
+    '![Remote alert](https://media.example.test/alert.wav)', '',
+    '![Remote chart](https://media.example.test/chart.png)', '',
+    '![Unavailable chart](assets/missing.png)', '',
+    '![HTML decoy](assets/html-decoy.png)', '',
+    '<video src="https://media.example.test/raw-html.webm" onerror="window.gmrFixtureUnsafe = true"></video>', '',
+    '[Open the reference](https://media.example.test/report.html)', '',
+    `![Baseline attachment](/uploads/${uploadToken}/chart.png)`, '',
+    '![Redirect decoy](https://media.example.test/redirect.png)', '',
+    '[![Linked clip](assets/linked.webm)](https://media.example.test/linked-reference.html)', '',
+    '![Broken image](assets/broken.png)',
+  ],
+  changes: {
+    3: '- ![Candidate chart](assets/chart.png)',
+    4: '- Verify the candidate reading.',
+    8: '![Candidate video](assets/walkthrough.webm)',
+    10: '[Candidate audio](assets/alert.wav)',
+    26: `![Candidate attachment](/uploads/${uploadToken}/chart.png)`,
+  },
+};
 const collapsed = {
   path: 'docs/collapsed.md',
   old: ['# Collapsed document', '', 'Original section.'],
@@ -155,13 +273,18 @@ const regular = {
   old: ['unformatted value'],
   changes: { 1: 'different unformatted value' },
 };
+const rawSymbols = {
+  path: 'docs/raw-symbols.md',
+  old: ['# Raw markers', '', '- Previous Markdown bullet'],
+  changes: { 3: '+ Literal Markdown bullet' },
+};
 const unavailable = {
   path: 'docs/unavailable.md',
   old: ['# Unavailable document', '', 'Old unavailable line'],
   changes: { 3: 'New unavailable line' },
   unavailable: true,
 };
-const files = [readme, guide, newGuide, codeAndLists, collapsed, regular, unavailable];
+const files = [readme, guide, newGuide, codeAndLists, listingGuide, sourceRowsGuide, mediaGuide, rawSymbols, collapsed, regular, unavailable];
 const mergeFiles = files.map((file) => file !== readme ? file : {
   ...file,
   old: file.old.map((line, i) => i === 3 ? 'Second synthetic old sentence' : line),
@@ -248,7 +371,7 @@ function sideCell(file, row, physicalSide, split = false) {
   return `<div data-testid="${physicalSide}-side" id="${id}" ${interop} ${coordinates}>
     ${row.type ? gutter(file, row, physicalSide) : ''}
     ${right ? '' : lineNumber(row.old, id, true)}${!split || right ? lineNumber(row.new, id, false) : ''}
-    <div class="line_content ${row.type ?? ''}" data-testid="${physicalSide}-content"><span class="line">${escapeHtml(row.text)}</span></div>
+    <div class="diff-td line_content ${row.type ?? ''}" data-testid="${physicalSide}-content"><span class="line">${escapeHtml(row.text)}</span></div>
   </div>`;
 }
 
@@ -508,6 +631,8 @@ const themeStyles = `
   .gl-new-dropdown-panel [data-testid="listbox-header-text"] { margin:0; font-weight:bold; }
   .file-holder, .rd-diff-file { display:block; border:1px solid var(--fixture-border); border-radius:6px; margin:1rem 0; background:var(--fixture-panel); }
   .file-title, .rd-diff-file header { background:var(--fixture-page); border-block-end:1px solid var(--fixture-border); padding:.5rem .75rem; }
+  .diff-td.line_content.new::before, .rd-line-content[data-change="added"]::before { content:"+"; }
+  .diff-td.line_content.old::before, .rd-line-content[data-change="removed"]::before { content:"-"; }
   .rd-diff-file header h2 { font-size:1rem; margin:.1rem 0; }
   .md table { border-collapse:collapse; }
   .md :is(th,td) { border:1px solid var(--fixture-border); padding:.3rem .6rem; }
@@ -553,7 +678,7 @@ function rapidHunk(file, rows, split) {
     const cells = split ? `${rapidLineNumber(left, 'old', id)}${rapidLineContent(left, 'old')}${rapidLineNumber(right, 'new', id)}${rapidLineContent(right, 'new')}`
       : `${rapidLineNumber(row, 'old', id)}${rapidLineNumber(row, 'new', id)}${rapidLineContent(row)}`;
     const discussionRow = (right ?? left)?.type === 'new' && (right ?? left)?.new === file.discussion
-      ? `<tr data-discussion-row="true">${split ? '<td colspan="2"></td>' : ''}<td colspan="${split ? 2 : 3}"><div data-gutter-toggle><button type="button" data-testid="gutter-avatar">Existing discussion</button></div></td></tr>`
+      ? `<tr data-discussion-row="true">${split ? '<td colspan="2"></td>' : ''}<td colspan="${split ? 2 : 3}"><div data-gutter-toggle data-fixture-discussion-line="${file.discussion}"><button type="button" data-testid="gutter-avatar">Existing discussion</button></div></td></tr>`
       : '';
     return `<tr id="${id}" data-hunk-lines="true" class="rd-hunk-lines">${cells}</tr>${discussionRow}`;
   }).join('');
@@ -684,7 +809,7 @@ function rapidScript() {
       const card = control.closest('diff-file');
       if (!card) return;
       window.nativeActions.push({ type: comment ? 'comment' : 'thread', file: card.dataset.fixturePath,
-        location: comment?.dataset.fixtureLocation ?? 'new:8' });
+        location: comment?.dataset.fixtureLocation ?? 'new:' + thread.dataset.fixtureDiscussionLine });
       if (thread) {
         thread.innerHTML = '<button type="button" data-testid="collapse-toggle">Hide discussion</button>';
         thread.after(Object.assign(document.createElement('span'), {textContent: 'Existing GitLab comment'}));
@@ -720,13 +845,68 @@ function rapidHtmlPage(merged) {
       </article><script>${rapidScript()}</script></body></html>`;
 }
 
+export const mediaHost = 'https://media.example.test';
+
+export function repositoryAssetPath(name, side, synthetic = false) {
+  const commits = synthetic ? mergeRefs : refs;
+  const before = side === 'old';
+  const project = before || synthetic ? 'group/project' : 'fork/project';
+  return `/${project}/-/raw/${before ? commits.base_sha : commits.head_sha}/docs/assets/${name}`;
+}
+
+export function uploadedChartPath(side) {
+  return `/-/project/${side === 'old' ? 42 : 23}/uploads/${uploadToken}/chart.png`;
+}
+
+async function serveMedia(route, name, side) {
+  const media = {
+    'chart.png': [side === 'old' ? 'baseline.png' : 'candidate.png', 'image/png'],
+    'linked.webm': ['walkthrough.webm', 'video/webm'],
+    'walkthrough.webm': ['walkthrough.webm', 'video/webm'],
+    'alert.wav': ['alert.wav', 'audio/wav'],
+  }[name];
+  if (!media) {
+    if (name === 'redirect.png') return route.fulfill({ status: 302, headers: { location: `${mediaHost}/unexpected.png`, 'access-control-allow-origin': '*' } });
+    if (name === 'html-decoy.png') {
+      return route.fulfill({ contentType: 'text/html', body: '<script>window.gmrFixtureUnsafe = true</script>' });
+    }
+    if (name === 'broken.png') return route.fulfill({ contentType: 'image/png', body: 'invalid PNG bytes' });
+    return route.fulfill({ status: 404 });
+  }
+  const [filename, contentType] = media;
+  const body = await readFile(new URL(`./browser-assets/${filename}`, import.meta.url));
+  const headers = { 'accept-ranges': 'bytes', 'access-control-allow-origin': '*' };
+  const requested = route.request().headers().range?.match(/^bytes=(\d+)-(\d*)$/);
+  if (requested) {
+    const start = Number(requested[1]);
+    const end = Math.min(requested[2] ? Number(requested[2]) : body.length - 1, body.length - 1);
+    if (start > end) return route.fulfill({ status: 416, headers: { ...headers, 'content-range': `bytes */${body.length}` } });
+    return route.fulfill({ status: 206, contentType, headers: { ...headers, 'content-range': `bytes ${start}-${end}/${body.length}` }, body: body.subarray(start, end + 1) });
+  }
+  return route.fulfill({ contentType, headers, body });
+}
+
 export async function registerFixtureRoutes(context) {
+  await context.route(`${mediaHost}/**`, async (route) => {
+    const url = new URL(route.request().url());
+    return serveMedia(route, url.pathname.slice(1), 'new');
+  });
   await context.route('https://*.gitlab.test/**', async (route) => {
     const url = new URL(route.request().url());
     const { pathname } = url;
     if (pathname === mrPath) {
       const body = hosts.indexOf(url.origin) >= 2 ? rapidHtmlPage(url.origin === hosts[3]) : htmlPage(url.origin === hosts[1]);
       return route.fulfill({ contentType: 'text/html', body });
+    }
+    const asset = pathname.match(/\/docs\/assets\/([^/]+)$/)?.[1];
+    if (asset) {
+      for (const side of ['old', 'new']) {
+        if (pathname === repositoryAssetPath(asset, side, url.origin === hosts[3])) return serveMedia(route, asset, side);
+      }
+      return route.fulfill({ status: 404 });
+    }
+    for (const side of ['old', 'new']) {
+      if (pathname === uploadedChartPath(side)) return serveMedia(route, 'chart.png', side);
     }
     if (pathname === apiPath) {
       return route.fulfill({ json: { source_project_id: 23, target_project_id: 42, diff_refs: refs } });
