@@ -58,6 +58,7 @@ export interface MarkdownRow {
   kind: 'context' | 'change';
   old: MarkdownBlock | null;
   current: MarkdownBlock | null;
+  inlineList?: MarkdownRow[];
 }
 
 export interface MarkdownFile {
@@ -337,6 +338,7 @@ interface RenderEnvironment {
 
 interface RenderedBlock extends MarkdownBlock {
   comparisonHtml: string;
+  inlineItems?: RenderedBlock[];
 }
 
 type MediaKind = 'image' | 'video' | 'audio';
@@ -841,6 +843,31 @@ function readPatch(oldLines: string[], newLines: string[], patch: string): Patch
   return { oldAnchors, newAnchors, oldToNew };
 }
 
+function renderInlineListItems(
+  group: Token[], items: MarkdownListItem[], start: number, changed: LineAnchor[],
+  env: RenderEnvironment, links?: LinkContext,
+): RenderedBlock[] | undefined {
+  const first = group[0];
+  const last = group[group.length - 1];
+  if (first.type !== 'bullet_list_open' || changed.some(anchor => anchor.line > start + items.length)
+    || !items.every((item, index) => item.depth === 0 && item.startLine === start + index + 1
+      && item.startLine === item.endLine)) return undefined;
+
+  const result: RenderedBlock[] = [];
+  let tokenIndex = 1;
+  for (const item of items) {
+    const itemStart = tokenIndex;
+    while (tokenIndex < group.length && group[tokenIndex].type !== 'list_item_close') tokenIndex++;
+    if (group[itemStart].type !== 'list_item_open' || tokenIndex >= group.length) return undefined;
+    const tokens = [first, ...group.slice(itemStart, ++tokenIndex), last];
+    const comparisonHtml = markdown.renderer.render(tokens, markdown.options, { ...env, media: 'compare' })
+      .replace(`data-gmr-list-item="${item.id}"`, 'data-gmr-list-item="1"');
+    const html = markdown.renderer.render(tokens, markdown.options, { ...env, links, media: 'display' });
+    result.push({ ...item, html, comparisonHtml, listItems: [item] });
+  }
+  return result;
+}
+
 function renderBlocks(
   source: string,
   lines: string[],
@@ -913,6 +940,8 @@ function renderBlocks(
       codeListings: codeListings.length ? codeListings : undefined,
       sourceRows: rows.length ? rows : undefined,
       sourceRowBarriers: barriers.length ? barriers : undefined,
+      inlineItems: html.includes('data-gmr-media=') ? undefined
+        : renderInlineListItems(group, listItems, start, changed, env, links),
     });
     nextLine = endLine + 1;
   }
@@ -963,7 +992,11 @@ function alignBlocks(old: RenderedBlock[], current: RenderedBlock[], oldToNew: n
       && block.endLine - block.startLine + 1 === bestOverlap
       && paired.endLine - paired.startLine + 1 === bestOverlap
       && block.comparisonHtml === paired.comparisonHtml ? 'context' : 'change';
-    rows.push({ kind, old: block, current: paired });
+    const row: MarkdownRow = { kind, old: block, current: paired };
+    if (kind === 'change' && block.inlineItems && paired.inlineItems) {
+      row.inlineList = alignBlocks(block.inlineItems, paired.inlineItems, oldToNew);
+    }
+    rows.push(row);
     oldIndex++;
     currentIndex++;
   }

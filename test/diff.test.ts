@@ -140,6 +140,31 @@ test('keeps list IDs stable across source shifts and excludes trailing separator
   assert.equal(row.current?.listItems?.flatMap(item => item.anchors).length, 0);
 });
 
+test('inline bullet list changes keep unchanged siblings as one context row', () => {
+  const old = '- Original question\n- Unchanged second\n- Unchanged third\n';
+  const current = '- Updated **question**\n- Unchanged second\n- Unchanged third\n';
+  const patch = '@@ -1,3 +1,3 @@\n-- Original question\n+- Updated **question**\n - Unchanged second\n - Unchanged third\n';
+  const [list] = buildMarkdownRows(old, current, patch);
+  assert.equal(list.old?.listItems?.length, 3);
+  assert.equal(list.current?.listItems?.length, 3);
+  assert.deepEqual(list.inlineList?.map(row => [row.kind, row.old?.startLine, row.current?.startLine]), [
+    ['change', 1, 1], ['context', 2, 2], ['context', 3, 3],
+  ]);
+  assert.deepEqual(list.inlineList?.[0].old?.anchors.map(anchor => [anchor.side, anchor.line]), [['old', 1]]);
+  assert.deepEqual(list.inlineList?.[0].current?.anchors.map(anchor => [anchor.side, anchor.line]), [['new', 1]]);
+  assert.match(list.inlineList?.[0].current?.html ?? '', /<strong>question<\/strong>/);
+});
+
+test('inline bullet list insertion keeps shifted siblings as context', () => {
+  const old = '- First\n- Second\n';
+  const current = '- First\n- Inserted\n- Second\n';
+  const patch = '@@ -1,2 +1,3 @@\n - First\n+- Inserted\n - Second\n';
+  const [list] = buildMarkdownRows(old, current, patch);
+  assert.deepEqual(list.inlineList?.map(row => [row.kind, row.old?.startLine, row.current?.startLine]), [
+    ['context', 1, 1], ['change', undefined, 2], ['context', 2, 3],
+  ]);
+});
+
 test('renders disabled task lists and GFM-style autolinks without interpreting escaped task markers', () => {
   const content = '- [ ] **Open**\n  - [x] Done\n- [x]via\n- \\[x] Escaped\n\nwww.example.com\n';
   const rendered = buildMarkdownRows(content, content, '').map(row => row.current?.html).join('');

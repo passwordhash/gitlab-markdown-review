@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Markdown Review for GitLab™",
   "description": "Review rendered Markdown diffs and start GitLab discussions from the Changes tab.",
-  "version": "0.4.4",
+  "version": "0.4.5",
   "minimum_chrome_version": "120",
   "icons": {
     "128": "icons/icon128.png"

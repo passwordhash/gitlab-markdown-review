@@ -9,6 +9,7 @@ import {
   type MarkdownReview,
   type MarkdownRow,
 } from './diff';
+import { highlightTextChange } from './inline-highlight';
 
 type View = 'markdown' | 'raw';
 type Side = LineAnchor['side'];
@@ -790,6 +791,7 @@ function mountBlock(
     cell.classList.add('gmr-blank');
     const spacer = element('div', 'gmr-markdown md gmr-blank-line');
     spacer.setAttribute('aria-hidden', 'true');
+    if (changed) spacer.classList.add('gmr-full-line-change');
     cell.append(spacer);
     blocks.push(mountGutter(row, cell, source, alternate));
     return;
@@ -798,6 +800,7 @@ function mountBlock(
   const contents = element('div', 'gmr-markdown md');
   // The diff module returns safe Markdown and inert media markers.
   contents.innerHTML = markdownBlock.html;
+  if (changed) highlightFullLines(contents, markdownBlock);
   for (const marker of contents.querySelectorAll<HTMLElement>('[data-gmr-media][data-gmr-media-src]')) {
     media.push({ marker, side });
   }
@@ -887,12 +890,21 @@ function mountBlock(
 
 function observeProjectedGutters(blocks: PreviewBlock[]) {
   const items = blocks.flatMap(({ cell, gutter, projection }) => {
-    return projection ? [{ cell, gutter, source: projection.element, fullHeight: projection.kind !== 'item' }] : [];
+    return projection ? [{ cell, target: gutter, source: projection.element, fullHeight: projection.kind !== 'item' }] : [];
   });
+  const cells = new Set(blocks.map(block => block.cell));
+  for (const cell of cells) {
+    for (const source of cell.querySelectorAll<HTMLElement>('.gmr-full-line-change:not(td, th)')) {
+      const target = element('div', 'gmr-full-line-background');
+      target.setAttribute('aria-hidden', 'true');
+      cell.prepend(target);
+      items.push({ cell, target, source, fullHeight: true });
+    }
+  }
   if (!items.length) return undefined;
   const align = () => {
     const cellTops = new Map<HTMLElement, number>();
-    const positions = items.flatMap(({ cell, gutter, source, fullHeight }) => {
+    const positions = items.flatMap(({ cell, target, source, fullHeight }) => {
       if (!source.getClientRects().length) return [];
       let cellTop = cellTops.get(cell);
       if (cellTop === undefined) {
@@ -900,11 +912,11 @@ function observeProjectedGutters(blocks: PreviewBlock[]) {
         cellTops.set(cell, cellTop);
       }
       const { top, height } = source.getBoundingClientRect();
-      return [{ gutter, top: top - cellTop, height: fullHeight ? height : null }];
+      return [{ target, top: top - cellTop, height: fullHeight ? height : null }];
     });
-    for (const { gutter, top, height } of positions) {
-      gutter.style.top = top + 'px';
-      if (height !== null) gutter.style.height = height + 'px';
+    for (const { target, top, height } of positions) {
+      target.style.top = top + 'px';
+      if (height !== null) target.style.height = height + 'px';
     }
   };
   const observer = new ResizeObserver(align);
@@ -1215,6 +1227,63 @@ function createMediaPreview(markers: MediaMarker[], review: MarkdownReview) {
   return { setVisible, dispose: () => setVisible(false) };
 }
 
+function renderedLine(root: HTMLElement, block: MarkdownBlock, line: number): HTMLElement | null {
+  const code = block.codeListings?.flatMap(listing => listing.lines).find(row => row.line === line);
+  if (code) return root.querySelector(`[data-gmr-code-line="${code.id}"]`);
+  const source = block.sourceRows?.find(row => row.line === line);
+  if (source) return root.querySelector(`[data-gmr-source-row="${source.id}"]`);
+  const item = block.listItems?.find(item => item.startLine === line && item.ownEndLine === line);
+  if (item) {
+    const entry = root.querySelector<HTMLElement>(`[data-gmr-list-item="${item.id}"]`);
+    return entry?.querySelector('ul, ol') ? null : entry;
+  }
+  return block.startLine === line && block.endLine === line ? root : null;
+}
+
+function highlightFullLines(root: HTMLElement, block: MarkdownBlock) {
+  const lines = block.anchors.flatMap(anchor => renderedLine(root, block, anchor.line) ?? []);
+  if (lines.length === 0 && block.anchors.length === block.endLine - block.startLine + 1) {
+    lines.push(root);
+  }
+  for (const line of lines) line.classList.add('gmr-full-line-change');
+}
+
+function highlightTableChange(old: HTMLTableRowElement, current: HTMLTableRowElement): boolean {
+  if (old.cells.length !== current.cells.length) return false;
+  const cells = Array.from(old.cells, (cell, index) => {
+    const next = current.cells[index];
+    const sameText = cell.textContent === next.textContent;
+    return { cell, next, retained: sameText || highlightTextChange(cell, next) };
+  });
+  if (!cells.some(({ retained }) => retained)) return false;
+  for (const { cell, next, retained } of cells) {
+    if (retained) continue;
+    cell.classList.add('gmr-full-line-change');
+    next.classList.add('gmr-full-line-change');
+  }
+  return true;
+}
+
+function highlightPairedChanges(pair: MarkdownRow, old: HTMLElement, current: HTMLElement) {
+  if (!pair.old || !pair.current || pair.old.anchors.length !== pair.current.anchors.length) return;
+  for (const [index, anchor] of pair.old.anchors.entries()) {
+    // Match positions within the aligned blocks, not across an inserted or removed source line.
+    const counterpart = pair.current.anchors[index];
+    if (anchor.line - pair.old.startLine !== counterpart.line - pair.current.startLine) continue;
+    const oldLine = renderedLine(old, pair.old, anchor.line);
+    const newLine = renderedLine(current, pair.current, counterpart.line);
+    if (!oldLine || !newLine || oldLine.querySelector('[data-gmr-media]') || newLine.querySelector('[data-gmr-media]')) continue;
+
+    const partial = oldLine instanceof HTMLTableRowElement && newLine instanceof HTMLTableRowElement
+      ? highlightTableChange(oldLine, newLine)
+      : highlightTextChange(oldLine, newLine);
+    if (partial) {
+      oldLine.classList.remove('gmr-full-line-change');
+      newLine.classList.remove('gmr-full-line-change');
+    }
+  }
+}
+
 function makePreview(
   native: NativeFile,
   review: MarkdownReview,
@@ -1229,24 +1298,45 @@ function makePreview(
   after.dataset.gmrPreviewAfter = '';
   const build: PreviewBuild = { blocks: [], media: [], rangeBarriers: getRangeBarriers(data), nativeLines };
 
-  for (const pair of data) {
+  function mountPair(pair: MarkdownRow, parent: HTMLElement) {
     const row = element('div', 'gmr-row');
     const changed = pair.kind === 'change';
+    const firstPreviousRow = parent.lastElementChild;
     if (native.split) {
       row.classList.add('gmr-split');
       mountBlock(row, build, pair.old, 'old', changed);
       mountBlock(row, build, pair.current, 'new', changed);
-      before.append(row);
+      parent.append(row);
     } else if (changed) {
       for (const [side, block] of [['old', pair.old], ['new', pair.current]] as const) {
         if (!block) continue;
         const changeRow = element('div', 'gmr-row');
         mountBlock(changeRow, build, block, side, true);
-        before.append(changeRow);
+        parent.append(changeRow);
       }
     } else {
       mountBlock(row, build, pair.current ?? pair.old, pair.current ? 'new' : 'old', false, pair.current ? pair.old : null);
-      before.append(row);
+      parent.append(row);
+    }
+    if (changed && pair.old && pair.current) {
+      const first = firstPreviousRow ? firstPreviousRow.nextElementSibling : parent.firstElementChild;
+      const last = parent.lastElementChild;
+      const old = first?.querySelector<HTMLElement>('.gmr-removed .gmr-markdown');
+      const current = last?.querySelector<HTMLElement>('.gmr-added .gmr-markdown');
+      if (old && current) highlightPairedChanges(pair, old, current);
+    }
+  }
+
+  for (const pair of data) {
+    if (!native.split && pair.inlineList) {
+      const list = element('div');
+      for (const item of pair.inlineList) mountPair(item, list);
+      for (const row of list.children) row.classList.add('gmr-inline-list-row');
+      list.firstElementChild?.classList.add('gmr-inline-list-first');
+      list.lastElementChild?.classList.add('gmr-inline-list-last');
+      before.append(...list.children);
+    } else {
+      mountPair(pair, before);
     }
   }
   native.grid.before(before);

@@ -855,11 +855,18 @@ test('Markdown prose keeps normal text selection and a gutter drag cannot cross 
     const paragraph = preview(guide).getByText(/^Begin with the canary environment/);
     await paragraph.scrollIntoViewIfNeeded();
     const textBox = await paragraph.evaluate((element) => {
-      const text = document.createTreeWalker(element, NodeFilter.SHOW_TEXT).nextNode();
+      const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+      const first = walker.nextNode();
+      let last = first;
+      let remaining = 36;
+      while (remaining > last.length) {
+        remaining -= last.length;
+        last = walker.nextNode();
+      }
       const range = document.createRange();
-      range.setStart(text, 0);
-      range.setEnd(text, 36);
-      const rect = range.getClientRects()[0];
+      range.setStart(first, 0);
+      range.setEnd(last, remaining);
+      const rect = range.getBoundingClientRect();
       return { x: rect.x, y: rect.y + rect.height / 2, width: rect.width };
     });
     await page.mouse.move(textBox.x + 1, textBox.y);
@@ -1736,6 +1743,43 @@ test('Markdown blank rows occupy exactly one ordinary text line without neighbor
       const grouped = preview(reviewGuide(page)).locator('.gmr-blank');
       assert.equal(await grouped.count(), 2);
       assert.ok(await grouped.evaluateAll((cells, height) => cells.every((cell) => Math.abs(cell.getBoundingClientRect().height - height) < 1), metrics.line));
+    } finally {
+      await page.close();
+    }
+  }
+});
+
+test('inline word highlights preserve Markdown and show list context once', async () => {
+  for (const host of hosts.slice(0, 2)) {
+    const page = await openMr(host);
+    try {
+      const rendered = preview(file(page, 'docs/review-guide.md'));
+      const oldLine = rendered.getByText('Collect the staging test results.', { exact: true });
+      const newLine = rendered.locator('li').filter({ hasText: 'Collect the staging and smoke-test results.' });
+      await newLine.first().waitFor();
+      assert.equal(await oldLine.count(), 1);
+      assert.deepEqual(await newLine.locator('.gmr-inline-added').allTextContents(), ['and smoke-']);
+      const removal = rendered.locator('.gmr-removed p').filter({ hasText: 'Put the test result' });
+      assert.ok((await removal.locator('.gmr-inline-removed').allTextContents()).includes('test'));
+      assert.equal(await rendered.locator('code').filter({ hasText: /^release\.yaml$/ }).count(), host === hosts[0] ? 1 : 2);
+      assert.equal(await rendered.locator('code').filter({ hasText: /^release\.yaml$/ }).locator('span').count(), 0);
+      assert.equal(await newLine.locator('.gmr-full-line-change').count(), 0);
+      assert.equal(await newLine.evaluate(node => node.classList.contains('gmr-full-line-change')), false);
+      const addedHeading = preview(file(page, 'docs/operations-checklist.md'))
+        .getByRole('heading', { name: 'Rehearse a rollback' });
+      assert.equal(await addedHeading.evaluate(node => !!node.closest('.gmr-added .gmr-full-line-change')), true);
+      const fullWidth = await addedHeading.evaluate(node => {
+        const cell = node.closest('.gmr-cell');
+        const stripe = cell.querySelector(':scope > .gmr-full-line-background');
+        const bounds = cell.getBoundingClientRect();
+        const background = stripe?.getBoundingClientRect();
+        return background && Math.abs(background.left - bounds.left) <= 1
+          && Math.abs(background.right - bounds.right) <= 1 && background.height > 0;
+      });
+      assert.equal(fullWidth, true);
+      const table = preview(handbook(page));
+      assert.equal(await table.locator('.gmr-removed td.gmr-full-line-change').filter({ hasText: /^off$/ }).count(), 1);
+      assert.equal(await table.locator('.gmr-added td.gmr-full-line-change').filter({ hasText: /^on$/ }).count(), 1);
     } finally {
       await page.close();
     }

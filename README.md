@@ -1,10 +1,12 @@
 # Markdown Review for GitLab™
 
-[![Release v0.4.4](https://img.shields.io/badge/release-v0.4.4-2563eb)](https://github.com/passwordhash/gitlab-markdown-review/raw/327b039e0f5552317f95bf9aaa581ea3cefdc293/gitlab-markdown-review-0.4.4.zip) ![Chrome 120+](https://img.shields.io/badge/Chrome-120%2B-4285f4)
+[![Release v0.4.5](https://img.shields.io/badge/release-v0.4.5-2563eb)](https://github.com/passwordhash/gitlab-markdown-review/releases/tag/v0.4.5) ![Chrome 120+](https://img.shields.io/badge/Chrome-120%2B-4285f4)
 
 Review rendered Markdown diffs in GitLab merge requests. Read changes in Inline or Split and start discussions on exact lines or ranges in GitLab’s own editor.
 
-[Download v0.4.4 ZIP](https://github.com/passwordhash/gitlab-markdown-review/raw/327b039e0f5552317f95bf9aaa581ea3cefdc293/gitlab-markdown-review-0.4.4.zip) · [Инструкция на русском](docs/ru.md)
+[Download v0.4.5 ZIP](https://github.com/passwordhash/gitlab-markdown-review/releases/download/v0.4.5/gitlab-markdown-review-0.4.5.zip)
+
+[Инструкция на русском](docs/ru.md)
 
 <sub>GITLAB is a trademark of GitLab Inc. in the United States and other countries and regions.</sub>
 
@@ -12,7 +14,7 @@ Review rendered Markdown diffs in GitLab merge requests. Read changes in Inline 
 
 ## Install
 
-1. Download `gitlab-markdown-review-0.4.4.zip` using the link above and extract it.
+1. Download `gitlab-markdown-review-0.4.5.zip` using the link above and extract it.
 2. In Chrome, open `chrome://extensions`, turn on **Developer mode**, and choose **Load unpacked**. Select the folder containing `manifest.json`.
 3. Open a merge request on GitLab.com or your self-managed HTTPS instance. Click the extension icon, select **Enable on this GitLab**, and approve access to that host.
 
@@ -25,6 +27,12 @@ To update an unpacked installation, extract the new ZIP into the same folder, cl
 - Drag in the left gutter or Shift-click line numbers to select a range within one visible hunk on the same side. Existing discussions stay in GitLab.
 - Use **Raw** for code fence markers, language labels, table separators, ranges crossing a table separator, collapsed context, and other lines without a Markdown gutter control. With Markdown selected, a file temporarily stays in Raw while it has several open comment editors or an editor on a hidden line. The Markdown view returns when the remaining editor can be shown with its rendered row or all editors close.
 - Read headings, tables, nested lists, task lists, and local syntax highlighting for SQL, Go, Python, and shell. The extension uses your existing GitLab session.
+
+## Change highlights
+
+In Inline and Split, fully added rows are green and fully removed rows are red across the diff column, including the line number and list marker. For edits within a matched row, only the changed text is tinted. Unchanged siblings in simple bullet lists appear once in Inline.
+
+![Full-width highlights on changed list items and word highlights on a changed paragraph in Inline](docs/inline-highlights.png)
 
 ## Media previews
 

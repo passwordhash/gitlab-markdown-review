@@ -130,6 +130,14 @@ diff-file:has(.gmr-range-probe) {
   grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 
+.gmr-inline-list-row:not(.gmr-inline-list-first) > .gmr-cell {
+  padding-block-start: 0;
+}
+
+.gmr-inline-list-row:not(.gmr-inline-list-last) > .gmr-cell {
+  padding-block-end: 0;
+}
+
 .gmr-split > .gmr-cell + .gmr-cell {
   border-inline-start: 1px solid var(--gmr-border);
 }
@@ -166,6 +174,41 @@ diff-file:has(.gmr-range-probe) {
 
 .gmr-cell.gmr-removed {
   --gmr-change-color: var(--gl-border-color-danger, #dd5343);
+}
+
+.gmr-cell.gmr-removed,
+.gmr-cell.gmr-added {
+  --gmr-full-line-bg: color-mix(in srgb, var(--gmr-change-color) 16%, transparent);
+}
+
+.gmr-preview:has(.gmr-full-line-background) {
+  isolation: isolate;
+}
+
+.gmr-full-line-background {
+  position: absolute;
+  inset-inline: 0;
+  z-index: -1;
+  pointer-events: none;
+  background-color: var(--gmr-full-line-bg);
+}
+
+:is(td, th).gmr-full-line-change {
+  background-color: var(--gmr-full-line-bg);
+}
+
+.gmr-inline-removed,
+.gmr-inline-added {
+  border-radius: 0.16em;
+  box-decoration-break: clone;
+}
+
+.gmr-inline-removed {
+  background-color: color-mix(in srgb, var(--gl-border-color-danger, #dd5343) 24%, transparent);
+}
+
+.gmr-inline-added {
+  background-color: color-mix(in srgb, var(--gl-border-color-success, #2da160) 24%, transparent);
 }
 
 .gmr-gutter {
